@@ -1,0 +1,256 @@
+"""Unit tests for core video format parsing and selector logic."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from video_downloader.downloader import (
+    apply_auth_options,
+    apply_network_options,
+    build_format_options,
+    build_format_selector,
+    extract_media_from_html,
+    has_curl_cffi,
+    make_unique_filepath,
+    resolve_ffmpeg_path,
+    should_retry_with_impersonate,
+    strip_ansi,
+    validate_url,
+)
+from video_downloader.history import HistoryEntry, append_history, clear_history, load_history
+from video_downloader.image_sniffer import extract_images_from_html
+from video_downloader.models import AuthConfig, NetworkConfig, VideoFormat, format_bytes, format_duration
+from video_downloader.settings import AppSettings, load_settings, save_settings
+from video_downloader.sniffer import _is_media_response, find_system_chromium, is_antibot_challenge
+
+
+def test_validate_url_accepts_http_and_https() -> None:
+    assert validate_url("  https://example.com/watch?v=1  ") == "https://example.com/watch?v=1"
+    assert validate_url("http://example.com/video.mp4") == "http://example.com/video.mp4"
+
+
+@pytest.mark.parametrize("bad_url", ["", "   ", "ftp://example.com/a.mp4", "not-a-url"])
+def test_validate_url_rejects_invalid_inputs(bad_url: str) -> None:
+    with pytest.raises(ValueError):
+        validate_url(bad_url)
+
+
+def test_build_format_options_filters_and_sorts() -> None:
+    raw = [
+        {"format_id": "sb0", "ext": "mhtml", "vcodec": "none", "acodec": "none"},
+        {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "tbr": 128},
+        {"format_id": "18", "ext": "mp4", "height": 360, "fps": 30, "vcodec": "avc1", "acodec": "mp4a", "tbr": 500},
+        {"format_id": "137", "ext": "mp4", "height": 1080, "fps": 30, "vcodec": "avc1", "acodec": "none", "tbr": 2500},
+        {"format_id": "137_low", "ext": "mp4", "height": 1080, "fps": 30, "vcodec": "avc1", "acodec": "none", "tbr": 1500},
+        {"format_id": "299", "ext": "mp4", "height": 1080, "fps": 60, "vcodec": "avc1", "acodec": "none", "tbr": 4200},
+    ]
+    formats = build_format_options(raw)
+    assert [f.format_id for f in formats] == ["299", "137", "18"]
+    assert "1080p 60fps" in formats[0].display_label()
+    assert "音视频" in formats[2].display_label()
+
+
+def test_build_format_selector_for_auto_and_specific_streams() -> None:
+    assert build_format_selector(None, "mp4") == "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+    assert build_format_selector(None, "mkv") == "bestvideo+bestaudio/best"
+
+    muxed = VideoFormat(
+        format_id="22",
+        ext="mp4",
+        resolution="1280x720",
+        height=720,
+        fps=30.0,
+        vcodec="avc1",
+        acodec="mp4a",
+        filesize=10_000_000,
+        tbr=1200.0,
+        has_video=True,
+        has_audio=True,
+    )
+    assert build_format_selector(muxed, "mp4") == "22/best"
+
+    video_only = VideoFormat(
+        format_id="137",
+        ext="mp4",
+        resolution="1920x1080",
+        height=1080,
+        fps=30.0,
+        vcodec="avc1",
+        acodec="none",
+        filesize=25_000_000,
+        tbr=2500.0,
+        has_video=True,
+        has_audio=False,
+    )
+    assert build_format_selector(video_only, "mp4") == "137+bestaudio[ext=m4a]/137+bestaudio/137"
+    assert build_format_selector(video_only, "mkv") == "137+bestaudio/137"
+
+
+def test_human_formatting_helpers() -> None:
+    assert format_bytes(1024 * 1024 * 15) == "15.0 MB"
+    assert format_duration(65) == "01:05"
+    assert format_duration(3661) == "01:01:01"
+
+
+def test_resolve_ffmpeg_path_finds_bundled_or_system_binary() -> None:
+    ffmpeg = resolve_ffmpeg_path()
+    assert ffmpeg is not None
+
+
+def test_strip_ansi_removes_color_codes() -> None:
+    raw = "\x1b[0;31mERROR:\x1b[0m [youtube] Sign in to confirm"
+    assert strip_ansi(raw) == "ERROR: [youtube] Sign in to confirm"
+
+
+def test_apply_auth_options_browser_and_cookiefile(tmp_path: Path) -> None:
+    opts_none: dict = {}
+    apply_auth_options(opts_none, AuthConfig(mode="none"))
+    assert "cookiesfrombrowser" not in opts_none
+    assert "cookiefile" not in opts_none
+
+    opts_browser: dict = {}
+    apply_auth_options(opts_browser, AuthConfig(mode="browser", browser="chrome"))
+    assert opts_browser["cookiesfrombrowser"] == ("chrome",)
+
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    opts_file: dict = {}
+    apply_auth_options(opts_file, AuthConfig(mode="file", cookie_file=cookie_file))
+    assert opts_file["cookiefile"] == str(cookie_file)
+
+
+def test_network_options_and_tls_fallback_detection() -> None:
+    assert has_curl_cffi() is True
+    assert should_retry_with_impersonate("SSL: UNEXPECTED_EOF_WHILE_READING") is True
+    assert should_retry_with_impersonate("HTTP Error 403: Forbidden") is True
+    assert should_retry_with_impersonate("Video unavailable") is False
+
+    opts: dict = {}
+    apply_network_options(opts, NetworkConfig(proxy="http://127.0.0.1:7890", concurrent_fragments=6), use_impersonate=True)
+    assert opts["proxy"] == "http://127.0.0.1:7890"
+    assert opts["concurrent_fragment_downloads"] == 6
+    assert opts["continuedl"] is True
+    assert "impersonate" in opts
+
+
+def test_settings_roundtrip(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "settings.json"
+    saved = AppSettings(
+        output_dir="/tmp/videos",
+        container="mkv",
+        auth_mode="browser",
+        auth_browser="chrome",
+        proxy="http://127.0.0.1:7890",
+        concurrent_fragments=4,
+    )
+    save_settings(saved, cfg_path)
+    loaded = load_settings(cfg_path)
+    assert loaded == saved
+
+
+def test_extract_media_from_html_sniffs_video_and_hls_urls() -> None:
+    sample_html = """
+    <html>
+      <head>
+        <title>Demo Clip</title>
+        <meta property="og:video:url" content="https://cdn.example.com/media/clip.mp4?token=abc" />
+      </head>
+      <body>
+        <video controls>
+          <source src="/uploads/stream/index.m3u8" type="application/x-mpegURL" />
+        </video>
+      </body>
+    </html>
+    """
+    title, formats = extract_media_from_html("https://example.com/upload/?f=demo.mp4", sample_html)
+    assert title == "Demo Clip"
+    direct_urls = [f.direct_url for f in formats]
+    assert "https://example.com/uploads/stream/index.m3u8" in direct_urls
+    assert "https://cdn.example.com/media/clip.mp4?token=abc" in direct_urls
+    assert all(f.referer == "https://example.com/upload/?f=demo.mp4" for f in formats)
+
+
+def test_antibot_detection_and_system_browser_discovery() -> None:
+    assert is_antibot_challenge(403, "Just a moment...") is True
+    assert is_antibot_challenge(403, "Denied", "<div class='cf-turnstile'></div>") is True
+    assert is_antibot_challenge(200, "My Video Page", "<video src='/a.mp4'></video>") is False
+    # On this macOS host, Chrome is installed so discovery should return an executable path.
+    assert find_system_chromium() is not None
+
+
+def test_extract_media_from_html_detects_download_button_links() -> None:
+    file_share_html = """
+    <html>
+      <head><title>File Share</title></head>
+      <body>
+        <a class="btn-download" href="/get.php?id=abc123" download>Download Video</a>
+      </body>
+    </html>
+    """
+    title, formats = extract_media_from_html("https://share.example.com/upload/?f=abc.mp4", file_share_html)
+    assert title == "File Share"
+    assert len(formats) == 1
+    assert formats[0].direct_url == "https://share.example.com/get.php?id=abc123"
+
+
+def test_audio_only_format_selector() -> None:
+    assert build_format_selector(None, "mp3") == "bestaudio/best"
+    assert build_format_selector(None, "m4a") == "bestaudio/best"
+
+
+def test_extract_images_from_html_picks_high_res_and_lazy_sources() -> None:
+    gallery_html = """
+    <html>
+      <head>
+        <title>Photo Album</title>
+        <meta property="og:image" content="https://cdn.example.com/hero.jpg" />
+      </head>
+      <body>
+        <img srcset="/img/small.jpg 400w, /img/large.jpg 1600w" alt="Landscape" />
+        <img data-original="https://cdn.example.com/lazy_photo.webp" width="800" height="600" />
+        <img src="/static/favicon.png" width="32" height="32" />
+      </body>
+    </html>
+    """
+    title, images = extract_images_from_html("https://gallery.example.com/post/1", gallery_html)
+    assert title == "Photo Album"
+    urls = [img.url for img in images]
+    assert "https://cdn.example.com/hero.jpg" in urls
+    assert "https://gallery.example.com/img/large.jpg" in urls
+    assert "https://cdn.example.com/lazy_photo.webp" in urls
+    favicon_items = [img for img in images if "favicon" in img.url]
+    assert favicon_items and favicon_items[0].is_likely_icon is True
+
+
+def test_is_media_response_rejects_html_even_when_url_ends_with_mp4() -> None:
+    assert _is_media_response("https://play.example.com/GEbnrgw61.mp4?k=123", "text/html; charset=utf-8") is False
+    assert _is_media_response("https://play.example.com/GEbnrgw61.mp4?k=123", "application/json") is False
+    assert _is_media_response("https://cdn.example.com/stream/video.mp4", "video/mp4") is True
+    assert _is_media_response("https://cdn.example.com/stream/index.m3u8", "application/vnd.apple.mpegurl") is True
+    assert _is_media_response("https://cdn.example.com/download?id=1", "application/octet-stream", "attachment; filename=a.mp4") is True
+
+
+def test_make_unique_filepath_avoids_overwriting(tmp_path: Path) -> None:
+    p1 = make_unique_filepath(tmp_path, "clip.mp4")
+    assert p1.name == "clip.mp4"
+    p1.write_bytes(b"data")
+    p2 = make_unique_filepath(tmp_path, "clip.mp4")
+    assert p2.name == "clip (1).mp4"
+    p2.write_bytes(b"data")
+    p3 = make_unique_filepath(tmp_path, "clip.mp4")
+    assert p3.name == "clip (2).mp4"
+
+
+def test_history_append_load_and_clear(tmp_path: Path) -> None:
+    hist_file = tmp_path / "history.json"
+    append_history(
+        HistoryEntry(title="Demo Video", url="https://example.com/v", filepath="/tmp/v.mp4", media_type="video"),
+        hist_file,
+    )
+    loaded = load_history(hist_file)
+    assert len(loaded) == 1
+    assert loaded[0].title == "Demo Video"
+    clear_history(hist_file)
+    assert load_history(hist_file) == []

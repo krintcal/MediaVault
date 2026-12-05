@@ -1,0 +1,463 @@
+"""Static HTML and dynamic Chromium-backed media sniffer fallback."""
+
+from __future__ import annotations
+
+import html
+import importlib.util
+import re
+import shutil
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+
+from video_downloader.models import NetworkConfig, VideoFormat, VideoInfo
+
+_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_MEDIA_EXTS = ("mp4", "m3u8", "webm", "mov", "mkv", "mpd")
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_VIDEO_SRC_RE = re.compile(
+    r"""<(?:video|source)\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']""",
+    re.IGNORECASE,
+)
+_META_VIDEO_RE = re.compile(
+    r"""<meta\b[^>]*?(?:property|name)\s*=\s*["'](?:og:video(?::url|:secure_url)?|twitter:player:stream)["'][^>]*?\bcontent\s*=\s*["']([^"']+)["']""",
+    re.IGNORECASE,
+)
+_DIRECT_MEDIA_URL_RE = re.compile(
+    r"""https?://[^\s"'<>\\]+?\.(?:mp4|m3u8|webm|mov|mkv|mpd)(?:\?[^\s"'<>\\]*)?""",
+    re.IGNORECASE,
+)
+_RELATIVE_MEDIA_URL_RE = re.compile(
+    r"""["']((?:/|\./)[^\s"'<>\\]+?\.(?:mp4|m3u8|webm|mov|mkv|mpd)(?:\?[^\s"'<>\\]*)?)["']""",
+    re.IGNORECASE,
+)
+_ANCHOR_TAG_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.IGNORECASE | re.DOTALL)
+_HREF_ATTR_RE = re.compile(r"""\bhref\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_IFRAME_SRC_RE = re.compile(r"""<iframe\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_DOWNLOAD_WORD_RE = re.compile(r"(?:download|下载|获取文件)", re.IGNORECASE)
+_ANTIBOT_TITLE_MARKERS = (
+    "just a moment",
+    "attention required",
+    "verify you are human",
+    "security check",
+    "access denied",
+    "ddos-guard",
+    "请完成安全验证",
+)
+_ANTIBOT_HTML_MARKERS = (
+    "cf-turnstile",
+    "challenges.cloudflare.com",
+    "g-recaptcha",
+    "hcaptcha.com",
+    "_cf_chl_opt",
+)
+
+
+def _has_curl_cffi() -> bool:
+    return importlib.util.find_spec("curl_cffi") is not None
+
+
+def find_system_chromium() -> str | None:
+    """Locate an already-installed Chromium-based browser on the host OS."""
+    candidates: list[Path] = []
+    if sys.platform == "darwin":
+        candidates.extend(
+            [
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+                Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+                Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            ]
+        )
+    for path in candidates:
+        if path.exists():
+            return str(path)
+
+    for binary in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
+        found = shutil.which(binary)
+        if found:
+            return found
+    return None
+
+
+def _guess_media_ext(url: str, content_type: str = "") -> str:
+    ct = content_type.lower()
+    if "mpegurl" in ct:
+        return "m3u8"
+    if "dash+xml" in ct:
+        return "mpd"
+    if "video/webm" in ct:
+        return "webm"
+    if "video/quicktime" in ct:
+        return "mov"
+    path = urlparse(url).path.lower()
+    for ext in _MEDIA_EXTS:
+        if path.endswith(f".{ext}"):
+            return ext
+    return "mp4"
+
+
+def is_antibot_challenge(status_code: int | None, title: str, body_html: str = "") -> bool:
+    """Detect whether a webpage returned an anti-bot or CAPTCHA challenge."""
+    lower_title = title.lower().strip()
+    if any(marker in lower_title for marker in _ANTIBOT_TITLE_MARKERS):
+        return True
+    if status_code in {403, 429, 503}:
+        lower_body = body_html[:16000].lower()
+        if any(marker in lower_body for marker in _ANTIBOT_HTML_MARKERS):
+            return True
+    return False
+
+
+_NON_MEDIA_CONTENT_TYPES = (
+    "text/html",
+    "application/xhtml",
+    "text/css",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "application/json",
+    "image/",
+    "font/",
+)
+
+
+def _is_media_response(url: str, content_type: str, content_disposition: str = "") -> bool:
+    ct = content_type.split(";")[0].strip().lower()
+    if any(ct.startswith(bad) for bad in _NON_MEDIA_CONTENT_TYPES):
+        return False
+    if ct.startswith("video/") or "mpegurl" in ct or "dash+xml" in ct:
+        return True
+    if "attachment" in content_disposition.lower():
+        return True
+    path = urlparse(url).path.lower()
+    if any(path.endswith(f".{ext}") for ext in _MEDIA_EXTS):
+        # Only trust extension-based matching when Content-Type is empty or binary/stream.
+        return not ct or ct == "application/octet-stream" or ct == "binary/octet-stream"
+    return False
+
+
+def _extract_download_anchor_urls(page_url: str, page_html: str) -> list[str]:
+    """Extract likely file-download <a href=...> URLs from file-sharing pages."""
+    results: list[str] = []
+    for attrs, inner_html in _ANCHOR_TAG_RE.findall(page_html):
+        href_match = _HREF_ATTR_RE.search(attrs)
+        if not href_match:
+            continue
+        raw_href = html.unescape(href_match.group(1)).strip()
+        if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "blob:", "data:")):
+            continue
+
+        has_download_attr = bool(re.search(r"\bdownload\b", attrs, re.IGNORECASE))
+        plain_text = re.sub(r"<[^>]+>", " ", inner_html)
+        looks_like_download_btn = bool(
+            has_download_attr
+            or _DOWNLOAD_WORD_RE.search(plain_text)
+            or _DOWNLOAD_WORD_RE.search(attrs)
+            or any(token in raw_href.lower() for token in ("download", "dl=", ".mp4", ".mkv", ".webm", ".mov"))
+        )
+        if not looks_like_download_btn:
+            continue
+
+        resolved = urljoin(page_url, raw_href)
+        parsed = urlparse(resolved)
+        if parsed.scheme in {"http", "https"} and parsed.netloc and resolved != page_url:
+            results.append(resolved)
+    return results
+
+
+def extract_media_from_html(page_url: str, page_html: str) -> tuple[str, list[VideoFormat]]:
+    """Extract embedded direct video/HLS URLs from raw HTML."""
+    title_match = _TITLE_RE.search(page_html)
+    title = html.unescape(title_match.group(1)).strip() if title_match else ""
+    if not title:
+        title = Path(urlparse(page_url).path).name or urlparse(page_url).netloc or "网页视频"
+
+    normalized_html = page_html.replace("\\/", "/")
+    raw_candidates: list[str] = []
+    for pattern in (_VIDEO_SRC_RE, _META_VIDEO_RE, _DIRECT_MEDIA_URL_RE, _RELATIVE_MEDIA_URL_RE):
+        for match in pattern.findall(normalized_html):
+            candidate = html.unescape(match).strip()
+            if not candidate or candidate.startswith("blob:") or candidate.startswith("data:"):
+                continue
+            resolved = urljoin(page_url, candidate)
+            parsed = urlparse(resolved)
+            if parsed.scheme in {"http", "https"} and parsed.netloc:
+                raw_candidates.append(resolved)
+
+    raw_candidates.extend(_extract_download_anchor_urls(page_url, page_html))
+
+    seen: set[str] = set()
+    formats: list[VideoFormat] = []
+    for idx, media_url in enumerate(raw_candidates, start=1):
+        if media_url in seen or media_url == page_url:
+            continue
+        seen.add(media_url)
+        ext = _guess_media_ext(media_url)
+        note = "HLS 嗅探流" if ext == "m3u8" else "网页嗅探直链"
+        formats.append(
+            VideoFormat(
+                format_id=f"sniff_{idx}",
+                ext="mp4" if ext == "m3u8" else ext,
+                resolution="原画质",
+                height=None,
+                fps=None,
+                vcodec="unknown",
+                acodec="unknown",
+                filesize=None,
+                tbr=None,
+                has_video=True,
+                has_audio=True,
+                note=note,
+                direct_url=media_url,
+                referer=page_url,
+            )
+        )
+    return title, formats
+
+
+def sniff_dynamic_browser_media(
+    page_url: str,
+    network: NetworkConfig | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> VideoInfo | None:
+    """Load a JS-rendered page in headless system Chromium via lightweight CDP and sniff media."""
+    browser_path = find_system_chromium()
+    if not browser_path:
+        if on_status:
+            on_status("未检测到本机 Chrome/Edge/Brave，跳过动态浏览器嗅探。")
+        return None
+
+    if on_status:
+        on_status("静态 HTML 未发现直链，正在启动本机 Chrome（轻量 CDP）动态嗅探媒体流...")
+
+    from video_downloader.cdp_browser import inspect_page_via_cdp
+
+    proxy_val = (network.proxy.strip() if network else "")
+    result = inspect_page_via_cdp(
+        chrome_path=browser_path,
+        page_url=page_url,
+        user_agent=_DEFAULT_USER_AGENT,
+        proxy=proxy_val,
+        scroll_steps=0,
+        wait_seconds=4.2,
+    )
+
+    page_title = result.title
+    if is_antibot_challenge(result.nav_status, page_title):
+        if on_status:
+            on_status(f"动态嗅探诊断：HTTP {result.nav_status}，页面标题「{page_title}」（人机验证/访问受限）。")
+        raise RuntimeError(
+            f"目标网页返回了人机验证或访问限制页（HTTP {result.nav_status}，标题：{page_title or '未知'}），无法自动抓取。"
+        )
+
+    discovered: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+
+    for ev in result.responses:
+        if not ev.url or ev.url in seen_urls or ev.url.startswith(("blob:", "data:")):
+            continue
+        if ev.status >= 400:
+            continue
+        if _is_media_response(ev.url, ev.content_type, ev.content_disposition):
+            seen_urls.add(ev.url)
+            discovered.append((ev.url, ev.content_type))
+
+    for raw in result.dom_video_urls:
+        if raw.startswith(("http://", "https://")) and raw not in seen_urls and raw != result.final_url:
+            seen_urls.add(raw)
+            discovered.append((raw, ""))
+
+    if on_status:
+        on_status(f"动态嗅探完成：页面标题「{page_title or '无'}」，共捕获 {len(discovered)} 条媒体流。")
+
+    if not discovered:
+        return None
+
+    formats: list[VideoFormat] = []
+    # Sort real network-verified video/HLS streams before generic DOM guesses.
+    discovered.sort(
+        key=lambda item: (
+            1 if (item[1].lower().startswith("video/") or "mpegurl" in item[1].lower() or "dash+xml" in item[1].lower()) else 0,
+            1 if ".m3u8" in item[0].lower() or ".mp4" in item[0].lower() else 0,
+        ),
+        reverse=True,
+    )
+    for idx, (media_url, ct) in enumerate(discovered, start=1):
+        ext = _guess_media_ext(media_url, ct)
+        host = urlparse(media_url).netloc
+        kind = "动态嗅探 HLS" if ext == "m3u8" else "动态嗅探视频流"
+        note = f"{kind} ({host})" if host else kind
+        formats.append(
+            VideoFormat(
+                format_id=f"dyn_{idx}",
+                ext="mp4" if ext == "m3u8" else ext,
+                resolution="原画质",
+                height=None,
+                fps=None,
+                vcodec="unknown",
+                acodec="unknown",
+                filesize=None,
+                tbr=None,
+                has_video=True,
+                has_audio=True,
+                note=note,
+                direct_url=media_url,
+                referer=page_url,
+            )
+        )
+
+    title = page_title or Path(urlparse(page_url).path).name or urlparse(page_url).netloc or "网页视频"
+    return VideoInfo(
+        url=page_url,
+        title=title,
+        uploader=urlparse(page_url).netloc or "Web",
+        duration=None,
+        thumbnail_url=None,
+        extractor="BrowserSniffer",
+        formats=formats,
+    )
+
+
+def sniff_webpage_media(
+    page_url: str,
+    network: NetworkConfig | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> VideoInfo | None:
+    """Try static HTML sniffing first, with diagnostics and dynamic Chrome fallback."""
+    proxy = (network.proxy.strip() if network else "")
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    headers = {"User-Agent": _DEFAULT_USER_AGENT, "Referer": page_url}
+
+    status_code: int | None = None
+    content_type = ""
+    body_text = ""
+    final_url = page_url
+
+    if _has_curl_cffi():
+        from curl_cffi import requests as curl_requests
+
+        resp = curl_requests.get(
+            page_url,
+            headers=headers,
+            proxies=proxies,
+            impersonate="chrome",
+            timeout=20,
+            allow_redirects=True,
+        )
+        status_code = resp.status_code
+        content_type = (resp.headers.get("content-type") or "").lower()
+        final_url = str(resp.url or page_url)
+        if not (content_type.startswith("video/") or "mpegurl" in content_type):
+            body_text = resp.text
+    else:
+        from urllib.request import Request, urlopen
+
+        req = Request(page_url, headers=headers)
+        with urlopen(req, timeout=20) as resp:
+            status_code = getattr(resp, "status", None)
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            final_url = resp.geturl() or page_url
+            if not (content_type.startswith("video/") or "mpegurl" in content_type):
+                body_text = resp.read().decode("utf-8", errors="ignore")
+
+    if content_type.startswith("video/") or "mpegurl" in content_type:
+        ext = _guess_media_ext(final_url, content_type)
+        title = Path(urlparse(final_url).path).stem or "网页视频"
+        return VideoInfo(
+            url=page_url,
+            title=title,
+            uploader=urlparse(final_url).netloc or "Web",
+            duration=None,
+            thumbnail_url=None,
+            extractor="DirectMedia",
+            formats=[
+                VideoFormat(
+                    format_id="direct_1",
+                    ext="mp4" if ext == "m3u8" else ext,
+                    resolution="原画质",
+                    height=None,
+                    fps=None,
+                    vcodec="unknown",
+                    acodec="unknown",
+                    filesize=None,
+                    tbr=None,
+                    has_video=True,
+                    has_audio=True,
+                    note="直链视频",
+                    direct_url=final_url,
+                    referer=page_url,
+                )
+            ],
+        )
+
+    title_match = _TITLE_RE.search(body_text)
+    raw_title = html.unescape(title_match.group(1)).strip() if title_match else ""
+    short_title = (raw_title[:60] + "...") if len(raw_title) > 60 else (raw_title or "无标题")
+
+    if on_status:
+        on_status(f"静态嗅探诊断：HTTP {status_code or '?'}，类型 {content_type.split(';')[0] or '未知'}，标题「{short_title}」")
+
+    if is_antibot_challenge(status_code, raw_title, body_text):
+        raise RuntimeError(
+            f"目标网页返回了人机验证或访问限制页（HTTP {status_code}，标题：{short_title}），无法自动抓取。"
+        )
+
+    if status_code in {404, 410}:
+        raise RuntimeError(f"目标页面不存在或资源已失效（HTTP {status_code}）。")
+
+    title, formats = extract_media_from_html(final_url, body_text)
+    if formats:
+        return VideoInfo(
+            url=page_url,
+            title=title,
+            uploader=urlparse(final_url).netloc or "Web",
+            duration=None,
+            thumbnail_url=None,
+            extractor="HTMLSniffer",
+            formats=formats,
+        )
+
+    # Check embedded <iframe> players (1 level deep) before launching dynamic Chrome.
+    for raw_iframe in _IFRAME_SRC_RE.findall(body_text)[:3]:
+        iframe_url = urljoin(final_url, html.unescape(raw_iframe).strip())
+        if not iframe_url.startswith(("http://", "https://")) or iframe_url == final_url:
+            continue
+        try:
+            if _has_curl_cffi():
+                from curl_cffi import requests as curl_requests
+
+                i_resp = curl_requests.get(
+                    iframe_url,
+                    headers={"User-Agent": _DEFAULT_USER_AGENT, "Referer": final_url},
+                    proxies=proxies,
+                    impersonate="chrome",
+                    timeout=12,
+                    allow_redirects=True,
+                )
+                iframe_html = i_resp.text if i_resp.status_code < 400 else ""
+            else:
+                iframe_html = ""
+            if iframe_html:
+                _, iframe_formats = extract_media_from_html(iframe_url, iframe_html)
+                if iframe_formats:
+                    return VideoInfo(
+                        url=page_url,
+                        title=title,
+                        uploader=urlparse(final_url).netloc or "Web",
+                        duration=None,
+                        thumbnail_url=None,
+                        extractor="IframeSniffer",
+                        formats=iframe_formats,
+                    )
+        except Exception:
+            continue
+
+    # Fallback to dynamic Chromium sniffing for JS-rendered players (if enabled).
+    if network is not None and not network.enable_dynamic_sniffer:
+        return None
+    return sniff_dynamic_browser_media(final_url, network=network, on_status=on_status)

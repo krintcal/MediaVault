@@ -1,0 +1,31 @@
+[project]
+name = "video-downloader"
+version = "0.7.1"
+description = "MediaVault: Lightweight PySide6 desktop web video, audio, and image downloader"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "PySide6>=6.7.0",
+    "yt-dlp[default,curl-cffi]>=2024.12.0",
+    "imageio-ffmpeg>=0.5.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pyinstaller>=6.10.0",
+]
+
+[project.scripts]
+video-downloader = "video_downloader.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/video_downloader"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

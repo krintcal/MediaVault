@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="52%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="glassGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="arrowGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#0F172A" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- macOS squircle background -->
+  <rect x="64" y="64" width="896" height="896" rx="210" fill="url(#bgGrad)"/>
+
+  <!-- Subtle top glass sheen -->
+  <rect x="92" y="92" width="840" height="420" rx="182" fill="url(#glassGrad)"/>
+
+  <!-- Media frame card -->
+  <g filter="url(#softShadow)">
+    <rect x="212" y="220" width="600" height="430" rx="72" fill="#FFFFFF" fill-opacity="0.16" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="14"/>
+    <!-- Play glyph inside frame -->
+    <path d="M446 348 C446 326 470 313 489 324 L624 405 C642 416 642 442 624 453 L489 534 C470 545 446 532 446 510 Z" fill="#FFFFFF"/>
+    <!-- Minimalist image mountain/sun accent dot -->
+    <circle cx="322" cy="332" r="32" fill="#38BDF8"/>
+  </g>
+
+  <!-- Sleek download tray & arrow -->
+  <g filter="url(#softShadow)">
+    <rect x="466" y="560" width="92" height="156" rx="34" fill="url(#arrowGrad)"/>
+    <path d="M388 682 L512 812 L636 682 C651 666 640 640 618 640 L406 640 C384 640 373 666 388 682 Z" fill="url(#arrowGrad)"/>
+    <rect x="304" y="836" width="416" height="40" rx="20" fill="#FFFFFF" fill-opacity="0.92"/>
+  </g>
+</svg>
