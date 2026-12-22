@@ -254,3 +254,34 @@ def test_history_append_load_and_clear(tmp_path: Path) -> None:
     assert loaded[0].title == "Demo Video"
     clear_history(hist_file)
     assert load_history(hist_file) == []
+
+
+def test_extract_js_base_url_candidates_and_iframe_unwrapping() -> None:
+    from video_downloader.sniffer import (
+        extract_js_base_url_candidates,
+        extract_media_from_iframe_url,
+    )
+
+    js_html = """
+    <script>
+      const VIDEO_BASE = "https://cdn.example.com";
+      const videoUrl = `${VIDEO_BASE}/${filename}`;
+    </script>
+    """
+    cands = extract_js_base_url_candidates(
+        "https://play.wrapper.example/GEbnrgw61.mp4?k=abc",
+        js_html,
+    )
+    assert "https://cdn.example.com/GEbnrgw61.mp4" in cands
+
+    spa_html = """<script>const f = `https://cdn.imgso.co/${u}`;</script>"""
+    spa_cands = extract_js_base_url_candidates(
+        "https://imgso.co/upload/?f=ivjUTtGyl.mp4",
+        spa_html,
+    )
+    assert "https://cdn.imgso.co/ivjUTtGyl.mp4" in spa_cands
+
+    iframe_media = extract_media_from_iframe_url(
+        "https://p.imgso.co?url=https%3A%2F%2Fcdn.imgso.co%2FivjUTtGyl.mp4&autoplay=true"
+    )
+    assert iframe_media == ["https://cdn.imgso.co/ivjUTtGyl.mp4"]

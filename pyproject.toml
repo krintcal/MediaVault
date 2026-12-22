@@ -1,6 +1,6 @@
 [project]
 name = "video-downloader"
-version = "0.7.1"
+version = "0.8.0"
 description = "MediaVault: Lightweight PySide6 desktop web video, audio, and image downloader"
 readme = "README.md"
 requires-python = ">=3.12"

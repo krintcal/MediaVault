@@ -38,6 +38,7 @@ class CDPPageResult:
     nav_status: int | None
     responses: list[CDPResponseEvent] = field(default_factory=list)
     dom_video_urls: list[str] = field(default_factory=list)
+    dom_iframe_urls: list[str] = field(default_factory=list)
     dom_images: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -76,6 +77,7 @@ def _pump_events(
     responses: list[CDPResponseEvent],
     nav_state: dict[str, Any],
     target_id: int | None = None,
+    stop_on_load: bool = False,
 ) -> dict[str, Any] | None:
     """Drain CDP WebSocket messages for up to `duration` seconds or until `target_id` replies."""
     deadline = time.monotonic() + duration
@@ -84,6 +86,8 @@ def _pump_events(
         try:
             raw = ws.recv(timeout=min(remaining, 0.25))
         except TimeoutError:
+            if stop_on_load and nav_state.get("loaded"):
+                return None
             continue
         except Exception:
             break
@@ -96,7 +100,13 @@ def _pump_events(
         if target_id is not None and msg.get("id") == target_id:
             return msg
 
-        if msg.get("method") == "Network.responseReceived":
+        method = msg.get("method")
+        if method == "Page.loadEventFired":
+            nav_state["loaded"] = True
+            if stop_on_load:
+                return None
+
+        if method == "Network.responseReceived":
             params = msg.get("params") or {}
             resp_obj = params.get("response") or {}
             resp_url = str(resp_obj.get("url") or "")
@@ -141,9 +151,10 @@ def inspect_page_via_cdp(
 
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     responses: list[CDPResponseEvent] = []
-    nav_state: dict[str, Any] = {"status": None, "url": page_url}
+    nav_state: dict[str, Any] = {"status": None, "url": page_url, "loaded": False}
     title = ""
     dom_video_urls: list[str] = []
+    dom_iframe_urls: list[str] = []
     dom_images: list[dict[str, Any]] = []
 
     try:
@@ -159,7 +170,9 @@ def inspect_page_via_cdp(
             _cdp_send(ws, seq, "Page.navigate", {"url": page_url})
             seq += 1
 
-            _pump_events(ws, wait_seconds, responses, nav_state)
+            # Wait until Page.loadEventFired (up to max(wait_seconds, 9s)), then settle for SPA hydration.
+            _pump_events(ws, max(wait_seconds, 9.0), responses, nav_state, stop_on_load=True)
+            _pump_events(ws, 2.5, responses, nav_state)
 
             # Optional multi-step scrolling for lazy-loaded image galleries.
             for step in range(1, scroll_steps + 1):
@@ -168,12 +181,15 @@ def inspect_page_via_cdp(
                 seq += 1
                 _pump_events(ws, 1.1, responses, nav_state)
 
-            # Evaluate DOM for title, video/source/download links, and rendered images.
+            # Evaluate DOM for title, video/source/download links, iframes, and rendered images.
             eval_js = """(() => {
+                const pageBase = window.location.origin + window.location.pathname + window.location.search;
+                const isSelf = (u) => !u || u === window.location.href || u === pageBase || u === (window.location.origin + '/');
                 const videos = [];
                 for (const el of document.querySelectorAll('video, video source')) {
-                    if (el.currentSrc) videos.push(el.currentSrc);
-                    if (el.src) videos.push(el.src);
+                    if (el.currentSrc && !isSelf(el.currentSrc)) videos.push(el.currentSrc);
+                    const rawAttr = (el.getAttribute('src') || '').trim();
+                    if (rawAttr && el.src && !isSelf(el.src)) videos.push(el.src);
                 }
                 for (const a of document.querySelectorAll('a[href]')) {
                     const href = a.href || '';
@@ -183,8 +199,15 @@ def inspect_page_via_cdp(
                         || text.includes('download') || text.includes('下载')
                         || cls.includes('download')
                         || /\\.(mp4|m3u8|webm|mov|mkv)(\\?|$)/i.test(href);
-                    if (isDl && href && href !== window.location.href) {
+                    if (isDl && href && !isSelf(href)) {
                         videos.push(href);
+                    }
+                }
+                const iframes = [];
+                for (const fr of document.querySelectorAll('iframe[src]')) {
+                    const rawAttr = (fr.getAttribute('src') || '').trim();
+                    if (rawAttr && fr.src && fr.src.startsWith('http') && !isSelf(fr.src)) {
+                        iframes.push(fr.src);
                     }
                 }
                 const images = [];
@@ -202,6 +225,7 @@ def inspect_page_via_cdp(
                     title: document.title || '',
                     href: window.location.href || '',
                     videos,
+                    iframes,
                     images
                 };
             })()"""
@@ -219,6 +243,7 @@ def inspect_page_via_cdp(
                     if val.get("href"):
                         nav_state["url"] = str(val["href"])
                     dom_video_urls = [str(u) for u in (val.get("videos") or []) if isinstance(u, str)]
+                    dom_iframe_urls = [str(u) for u in (val.get("iframes") or []) if isinstance(u, str)]
                     dom_images = [item for item in (val.get("images") or []) if isinstance(item, dict)]
     finally:
         try:
@@ -237,5 +262,6 @@ def inspect_page_via_cdp(
         nav_status=nav_state.get("status"),
         responses=responses,
         dom_video_urls=dom_video_urls,
+        dom_iframe_urls=dom_iframe_urls,
         dom_images=dom_images,
     )

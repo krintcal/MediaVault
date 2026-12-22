@@ -460,10 +460,13 @@ def _download_once(
     if request.direct_url:
         target_url = request.direct_url
         ydl_opts["format"] = "best"
+        headers = dict(ydl_opts.get("http_headers") or {})
+        headers.setdefault("Accept", "*/*")
+        headers.setdefault("Sec-Fetch-Dest", "video")
+        headers.setdefault("Sec-Fetch-Mode", "no-cors")
         if request.referer:
-            headers = dict(ydl_opts.get("http_headers") or {})
             headers["Referer"] = request.referer
-            ydl_opts["http_headers"] = headers
+        ydl_opts["http_headers"] = headers
 
     import yt_dlp
 
@@ -523,7 +526,12 @@ def _download_direct_stream(
     is_cancelled: Callable[[], bool] | None,
 ) -> Path:
     """Stream-download a direct HTTP file URL when yt-dlp rejects it as unsupported."""
-    headers = {"User-Agent": _DEFAULT_USER_AGENT}
+    headers = {
+        "User-Agent": _DEFAULT_USER_AGENT,
+        "Accept": "*/*",
+        "Sec-Fetch-Dest": "video",
+        "Sec-Fetch-Mode": "no-cors",
+    }
     if request.referer:
         headers["Referer"] = request.referer
 

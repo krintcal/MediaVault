@@ -9,7 +9,7 @@ import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 from video_downloader.models import NetworkConfig, VideoFormat, VideoInfo
 
@@ -39,6 +39,20 @@ _ANCHOR_TAG_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.IGNORECASE | re.DOTALL)
 _HREF_ATTR_RE = re.compile(r"""\bhref\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 _IFRAME_SRC_RE = re.compile(r"""<iframe\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 _DOWNLOAD_WORD_RE = re.compile(r"(?:download|下载|获取文件)", re.IGNORECASE)
+_JS_VIDEO_BASE_RE = re.compile(
+    r"""(?:VIDEO_BASE|CDN_URL|BASE_URL|MEDIA_BASE|VIDEO_HOST|CDN_HOST|STREAM_BASE|VIDEO_CDN)\s*[:=]\s*["'](https?://[^"'`\s]+)["']""",
+    re.IGNORECASE,
+)
+_JS_TEMPLATE_BASE_RE = re.compile(
+    r"""`(https?://[^$`"'\s]+)/\$\{[^}]+\}`""",
+    re.IGNORECASE,
+)
+_VIDEO_FETCH_HEADERS = {
+    "User-Agent": _DEFAULT_USER_AGENT,
+    "Accept": "*/*",
+    "Sec-Fetch-Dest": "video",
+    "Sec-Fetch-Mode": "no-cors",
+}
 _ANTIBOT_TITLE_MARKERS = (
     "just a moment",
     "attention required",
@@ -124,6 +138,109 @@ _NON_MEDIA_CONTENT_TYPES = (
     "image/",
     "font/",
 )
+
+
+def _strip_fragment(url: str) -> str:
+    parsed = urlparse(url)
+    return parsed._replace(fragment="").geturl()
+
+
+def _extract_media_filename_from_url(page_url: str) -> str | None:
+    """Extract a media filename (e.g. abc.mp4) from URL path, hash fragment, or query params."""
+    parsed = urlparse(page_url)
+    candidates: list[str] = []
+    if parsed.path:
+        candidates.append(Path(unquote(parsed.path)).name)
+    if parsed.fragment:
+        frag_path = parsed.fragment.split("?", 1)[0]
+        candidates.append(Path(unquote(frag_path)).name)
+    qs = parse_qs(parsed.query)
+    for key in ("f", "file", "v", "video", "id", "name"):
+        for val in qs.get(key, []):
+            candidates.append(Path(unquote(val)).name)
+    for name in candidates:
+        lower = name.lower()
+        if any(lower.endswith(f".{ext}") for ext in _MEDIA_EXTS):
+            return name
+    return None
+
+
+def extract_js_base_url_candidates(page_url: str, page_html: str) -> list[str]:
+    """Construct candidate direct media URLs when JS combines a CDN base constant with the page's filename."""
+    filename = _extract_media_filename_from_url(page_url)
+    if not filename:
+        return []
+    bases: list[str] = []
+    for pattern in (_JS_VIDEO_BASE_RE, _JS_TEMPLATE_BASE_RE):
+        for match in pattern.findall(page_html):
+            base = html.unescape(match).strip().rstrip("/")
+            if base.startswith(("http://", "https://")) and base not in bases:
+                bases.append(base)
+    results: list[str] = []
+    page_no_frag = _strip_fragment(page_url)
+    for base in bases:
+        cand = f"{base}/{filename}"
+        if cand != page_url and _strip_fragment(cand) != page_no_frag and cand not in results:
+            results.append(cand)
+    return results
+
+
+def extract_media_from_iframe_url(iframe_url: str) -> list[str]:
+    """Unwrap direct media URLs embedded in player iframe query parameters (e.g. ?url=...&fallback=...)."""
+    parsed = urlparse(iframe_url)
+    qs = parse_qs(parsed.query)
+    found: list[str] = []
+    for key in ("url", "src", "file", "video", "fallback", "stream", "media"):
+        for val in qs.get(key, []):
+            cand = unquote(val).strip()
+            if not cand.startswith(("http://", "https://")):
+                continue
+            cand_path = urlparse(cand).path.lower()
+            if any(cand_path.endswith(f".{ext}") for ext in _MEDIA_EXTS) and cand not in found:
+                found.append(cand)
+    return found
+
+
+def _probe_direct_media_url(
+    url: str,
+    referer: str = "",
+    proxies: dict[str, str] | None = None,
+) -> tuple[bool, str, str]:
+    """Verify whether `url` serves an actual media stream when requested with browser video headers."""
+    headers = dict(_VIDEO_FETCH_HEADERS)
+    headers["Range"] = "bytes=0-1023"
+    if referer:
+        headers["Referer"] = referer
+    try:
+        if _has_curl_cffi():
+            from curl_cffi import requests as curl_requests
+
+            resp = curl_requests.get(
+                url,
+                headers=headers,
+                proxies=proxies,
+                impersonate="chrome",
+                timeout=10,
+                allow_redirects=True,
+            )
+            status = resp.status_code
+            ct = (resp.headers.get("content-type") or "").lower()
+            cd = resp.headers.get("content-disposition") or ""
+            final = str(resp.url or url)
+        else:
+            from urllib.request import Request, urlopen
+
+            req = Request(url, headers=headers)
+            with urlopen(req, timeout=10) as resp:
+                status = getattr(resp, "status", 200)
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                cd = resp.headers.get("Content-Disposition") or ""
+                final = resp.geturl() or url
+        if status in {200, 206} and _is_media_response(final, ct, cd):
+            return True, final, ct
+    except Exception:
+        return False, url, ""
+    return False, url, ""
 
 
 def _is_media_response(url: str, content_type: str, content_disposition: str = "") -> bool:
@@ -267,10 +384,49 @@ def sniff_dynamic_browser_media(
             seen_urls.add(ev.url)
             discovered.append((ev.url, ev.content_type))
 
+    page_no_frag = _strip_fragment(page_url)
+    final_no_frag = _strip_fragment(result.final_url)
+
     for raw in result.dom_video_urls:
-        if raw.startswith(("http://", "https://")) and raw not in seen_urls and raw != result.final_url:
+        raw_no_frag = _strip_fragment(raw)
+        if (
+            raw.startswith(("http://", "https://"))
+            and raw not in seen_urls
+            and raw_no_frag not in {page_no_frag, final_no_frag}
+        ):
             seen_urls.add(raw)
             discovered.append((raw, ""))
+
+    # Inspect rendered iframe players (e.g. React SPAs that mount <iframe src="https://p.host?url=https://cdn.../a.mp4">).
+    for iframe_url in result.dom_iframe_urls[:4]:
+        for unwrapped in extract_media_from_iframe_url(iframe_url):
+            if unwrapped not in seen_urls:
+                seen_urls.add(unwrapped)
+                discovered.append((unwrapped, ""))
+
+    if not discovered and result.dom_iframe_urls:
+        proxies = {"http": proxy_val, "https": proxy_val} if proxy_val else None
+        for iframe_url in result.dom_iframe_urls[:2]:
+            try:
+                if _has_curl_cffi():
+                    from curl_cffi import requests as curl_requests
+
+                    i_resp = curl_requests.get(
+                        iframe_url,
+                        headers={"User-Agent": _DEFAULT_USER_AGENT, "Referer": result.final_url},
+                        proxies=proxies,
+                        impersonate="chrome",
+                        timeout=10,
+                        allow_redirects=True,
+                    )
+                    if i_resp.status_code < 400:
+                        _, iframe_formats = extract_media_from_html(iframe_url, i_resp.text)
+                        for fmt in iframe_formats:
+                            if fmt.direct_url and fmt.direct_url not in seen_urls:
+                                seen_urls.add(fmt.direct_url)
+                                discovered.append((fmt.direct_url, ""))
+            except Exception:
+                continue
 
     if on_status:
         on_status(f"动态嗅探完成：页面标题「{page_title or '无'}」，共捕获 {len(discovered)} 条媒体流。")
@@ -410,6 +566,40 @@ def sniff_webpage_media(
     if status_code in {404, 410}:
         raise RuntimeError(f"目标页面不存在或资源已失效（HTTP {status_code}）。")
 
+    # Some video CDNs return an HTML wrapper for document requests, but serve the actual video
+    # when requested with browser <video> headers (Sec-Fetch-Dest: video).
+    if any(urlparse(final_url).path.lower().endswith(f".{ext}") for ext in _MEDIA_EXTS):
+        ok, media_url, media_ct = _probe_direct_media_url(final_url, referer=page_url, proxies=proxies)
+        if ok:
+            ext = _guess_media_ext(media_url, media_ct)
+            title = Path(urlparse(media_url).path).stem or "网页视频"
+            return VideoInfo(
+                url=page_url,
+                title=title,
+                uploader=urlparse(media_url).netloc or "Web",
+                duration=None,
+                thumbnail_url=None,
+                extractor="DirectMedia",
+                formats=[
+                    VideoFormat(
+                        format_id="direct_1",
+                        ext="mp4" if ext == "m3u8" else ext,
+                        resolution="原画质",
+                        height=None,
+                        fps=None,
+                        vcodec="unknown",
+                        acodec="unknown",
+                        filesize=None,
+                        tbr=None,
+                        has_video=True,
+                        has_audio=True,
+                        note="直链视频",
+                        direct_url=media_url,
+                        referer=page_url,
+                    )
+                ],
+            )
+
     title, formats = extract_media_from_html(final_url, body_text)
     if formats:
         return VideoInfo(
@@ -420,6 +610,43 @@ def sniff_webpage_media(
             thumbnail_url=None,
             extractor="HTMLSniffer",
             formats=formats,
+        )
+
+    # Check JS CDN base-URL patterns (e.g. const VIDEO_BASE = "https://cdn..."; `${VIDEO_BASE}/${filename}`),
+    # verifying each candidate with a real Range + Sec-Fetch-Dest: video probe to avoid false positives.
+    js_base_candidates = extract_js_base_url_candidates(final_url, body_text)
+    verified_js_formats: list[VideoFormat] = []
+    for idx, cand in enumerate(js_base_candidates[:4], start=1):
+        ok, verified_url, verified_ct = _probe_direct_media_url(cand, referer=final_url, proxies=proxies)
+        if ok:
+            ext = _guess_media_ext(verified_url, verified_ct)
+            verified_js_formats.append(
+                VideoFormat(
+                    format_id=f"sniff_js_{idx}",
+                    ext="mp4" if ext == "m3u8" else ext,
+                    resolution="原画质",
+                    height=None,
+                    fps=None,
+                    vcodec="unknown",
+                    acodec="unknown",
+                    filesize=None,
+                    tbr=None,
+                    has_video=True,
+                    has_audio=True,
+                    note="脚本嗅探直链",
+                    direct_url=verified_url,
+                    referer=final_url,
+                )
+            )
+    if verified_js_formats:
+        return VideoInfo(
+            url=page_url,
+            title=title,
+            uploader=urlparse(final_url).netloc or "Web",
+            duration=None,
+            thumbnail_url=None,
+            extractor="HTMLSniffer",
+            formats=verified_js_formats,
         )
 
     # Check embedded <iframe> players (1 level deep) before launching dynamic Chrome.
