@@ -40,7 +40,6 @@ from PySide6.QtWidgets import (
 from video_downloader import __version__
 from video_downloader.downloader import build_format_selector, has_curl_cffi, resolve_ffmpeg_path
 from video_downloader.history import HistoryEntry, append_history, clear_history, load_history
-from video_downloader.image_sniffer import fetch_image_bytes
 from video_downloader.models import (
     AuthConfig,
     DownloadProgress,
@@ -152,7 +151,7 @@ class BatchQueueDialog(QDialog):
 
 
 class ImagePreviewDialog(QDialog):
-    """Modal dialog showing a larger preview of a discovered webpage image."""
+    """Modal dialog showing a larger preview of a discovered webpage image (supports async load)."""
 
     def __init__(self, item: ImageItem, raw_bytes: bytes | None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -163,20 +162,12 @@ class ImagePreviewDialog(QDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        img_lbl = QLabel("无法加载预览")
-        img_lbl.setObjectName("thumbnailBox")
-        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._img_lbl = QLabel("正在加载原图..." if raw_bytes is None else "无法加载预览")
+        self._img_lbl.setObjectName("thumbnailBox")
+        self._img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if raw_bytes:
-            pix = QPixmap()
-            if pix.loadFromData(raw_bytes):
-                scaled = pix.scaled(
-                    640,
-                    400,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                img_lbl.setPixmap(scaled)
-        layout.addWidget(img_lbl, stretch=1)
+            self.set_image_bytes(raw_bytes)
+        layout.addWidget(self._img_lbl, stretch=1)
 
         dim = f"{item.width}×{item.height}" if (item.width and item.height) else "未知尺寸"
         info_lbl = QLabel(f"格式：{item.ext.upper()}  |  尺寸：{dim}  |  地址：{item.url[:90]}")
@@ -195,6 +186,22 @@ class ImagePreviewDialog(QDialog):
         btn_row.addStretch()
         btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
+
+    def set_image_bytes(self, raw_bytes: bytes) -> None:
+        pix = QPixmap()
+        if pix.loadFromData(raw_bytes):
+            scaled = pix.scaled(
+                640,
+                400,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._img_lbl.setPixmap(scaled)
+        else:
+            self._img_lbl.setText("无法解码图片")
+
+    def set_load_failed(self) -> None:
+        self._img_lbl.setText("原图加载失败，请检查代理或目标防盗链")
 
 
 class MainWindow(QMainWindow):
@@ -230,6 +237,7 @@ class MainWindow(QMainWindow):
         self._batch_session_ids: list[str] = []
 
         self._image_scan_result: ImageScanResult | None = None
+        self._image_scan_gen: int = 0
         self._image_scan_worker: ImageScanWorker | None = None
         self._image_thumb_worker: ImageThumbBatchWorker | None = None
         self._image_download_worker: ImageDownloadWorker | None = None
@@ -1491,7 +1499,11 @@ class MainWindow(QMainWindow):
         self.thumbnail_label.setPixmap(QPixmap())
         self.thumbnail_label.setText("加载封面...")
         if info.thumbnail_url:
-            self._thumbnail_worker = ThumbnailWorker(info.thumbnail_url)
+            self._thumbnail_worker = ThumbnailWorker(
+                info.thumbnail_url,
+                referer=info.url,
+                proxy=self.proxy_input.text().strip(),
+            )
             self._track_worker(self._thumbnail_worker)
             self._thumbnail_worker.loaded.connect(self._on_thumbnail_loaded)
             self._thumbnail_worker.start()
@@ -1794,6 +1806,8 @@ class MainWindow(QMainWindow):
             self._pump_download_queue()
             return
 
+        # Clear any lingering batch session so subsequent single downloads aren't misclassified.
+        self._batch_session_ids = []
         self._set_video_busy(parsing=False, downloading=False)
         self.status_label.setText("下载已取消")
         self.stats_label.setText("")
@@ -1853,9 +1867,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "请先输入要检索图片的网页链接。")
             return
 
+        self._image_scan_gen += 1
         if self._image_thumb_worker and self._image_thumb_worker.isRunning():
             self._image_thumb_worker.stop()
-            self._image_thumb_worker.wait(500)
 
         self._persist_current_settings()
         self._set_image_busy(scanning=True)
@@ -1880,8 +1894,9 @@ class MainWindow(QMainWindow):
         self._set_image_busy(scanning=False, saving=False)
         self.img_progress_bar.setRange(0, 100)
         self.img_progress_bar.setValue(0)
+        extra_hint = "（缩略图预览前 60 张，全选仍可保存全部）" if len(result.images) > 60 else "（双击可预览大图）"
         self.img_status_label.setText(
-            f"检索完成（{result.source}）：共发现 {len(result.images)} 张图片（双击可预览大图）"
+            f"检索完成（{result.source}）：共发现 {len(result.images)} 张图片{extra_hint}"
         )
         self.img_stats_label.setText(result.page_title[:36])
         self._refresh_image_gallery()
@@ -1890,6 +1905,7 @@ class MainWindow(QMainWindow):
             self._image_thumb_worker = ImageThumbBatchWorker(
                 result.images,
                 proxy=self.proxy_input.text().strip(),
+                generation=self._image_scan_gen,
             )
             self._track_worker(self._image_thumb_worker)
             self._image_thumb_worker.thumb_ready.connect(self._on_gallery_thumb_ready)
@@ -1947,7 +1963,9 @@ class MainWindow(QMainWindow):
         self.gallery_stack.setCurrentIndex(1 if filtered else 0)
         self._update_image_count_pill()
 
-    def _on_gallery_thumb_ready(self, url: str, raw_bytes: bytes) -> None:
+    def _on_gallery_thumb_ready(self, generation: int, url: str, raw_bytes: bytes) -> None:
+        if generation != self._image_scan_gen:
+            return
         pix = QPixmap()
         if not pix.loadFromData(raw_bytes):
             return
@@ -1980,13 +1998,28 @@ class MainWindow(QMainWindow):
         if not isinstance(img, ImageItem):
             return
         raw = self._raw_image_cache.get(img.url)
-        if raw is None:
-            try:
-                raw, _ = fetch_image_bytes(img.url, referer=img.referer, proxy=self.proxy_input.text().strip(), timeout=10)
-                self._cache_preview_bytes(img.url, raw)
-            except Exception:
-                raw = None
         dlg = ImagePreviewDialog(img, raw, self)
+        if raw is None:
+            preview_worker = ThumbnailWorker(
+                img.url,
+                referer=img.referer,
+                proxy=self.proxy_input.text().strip(),
+                timeout=12,
+            )
+            self._track_worker(preview_worker)
+
+            def _on_loaded(data: bytes, target_url: str = img.url, target_dlg: ImagePreviewDialog = dlg) -> None:
+                self._cache_preview_bytes(target_url, data)
+                if target_dlg.isVisible():
+                    target_dlg.set_image_bytes(data)
+
+            def _on_failed(target_dlg: ImagePreviewDialog = dlg) -> None:
+                if target_dlg.isVisible():
+                    target_dlg.set_load_failed()
+
+            preview_worker.loaded.connect(_on_loaded)
+            preview_worker.failed.connect(_on_failed)
+            preview_worker.start()
         dlg.exec()
 
     def _selected_gallery_images(self) -> list[ImageItem]:
@@ -2059,6 +2092,7 @@ class MainWindow(QMainWindow):
         self._track_worker(self._image_download_worker)
         self._image_download_worker.progress.connect(self._on_img_batch_progress)
         self._image_download_worker.finished_ok.connect(self._on_img_batch_finished)
+        self._image_download_worker.cancelled.connect(self._on_img_batch_cancelled)
         self._image_download_worker.failed.connect(self._on_img_batch_failed)
         self._image_download_worker.start()
 
@@ -2117,6 +2151,19 @@ class MainWindow(QMainWindow):
         box.exec()
         if box.clickedButton() == reveal_btn:
             reveal_in_finder(folder)
+
+    def _on_img_batch_cancelled(self, succeeded: int, _failed: int, folder: str) -> None:
+        self._set_image_busy(scanning=False, saving=False)
+        self.img_status_label.setText(f"批量保存已取消（已保存 {succeeded} 张）")
+        self.img_stats_label.setText("")
+        task = self._task_by_id.get(self._active_image_task_id or "")
+        self._active_image_task_id = None
+        if task is not None:
+            task.status = "cancelled"
+            task.filepath = folder if succeeded > 0 else ""
+            task.stats_text = f"已由用户取消（已保存 {succeeded} 张）"
+            task.timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._refresh_single_task_card(task.task_id)
 
     def _on_img_batch_failed(self, error_msg: str) -> None:
         self._set_image_busy(scanning=False, saving=False)

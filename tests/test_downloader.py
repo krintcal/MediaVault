@@ -172,12 +172,14 @@ def test_extract_media_from_html_sniffs_video_and_hls_urls() -> None:
     assert all(f.referer == "https://example.com/upload/?f=demo.mp4" for f in formats)
 
 
-def test_antibot_detection_and_system_browser_discovery() -> None:
+def test_antibot_detection_and_system_browser_discovery(monkeypatch) -> None:
     assert is_antibot_challenge(403, "Just a moment...") is True
     assert is_antibot_challenge(403, "Denied", "<div class='cf-turnstile'></div>") is True
     assert is_antibot_challenge(200, "My Video Page", "<video src='/a.mp4'></video>") is False
-    # On this macOS host, Chrome is installed so discovery should return an executable path.
-    assert find_system_chromium() is not None
+    # Decoupled from host Chrome installation so CI environments pass reliably.
+    monkeypatch.setattr("video_downloader.sniffer.shutil.which", lambda name: "/usr/bin/chromium" if name == "chromium" else None)
+    monkeypatch.setattr("video_downloader.sniffer.Path.exists", lambda _self: False)
+    assert find_system_chromium() == "/usr/bin/chromium"
 
 
 def test_extract_media_from_html_detects_download_button_links() -> None:
@@ -285,3 +287,82 @@ def test_extract_js_base_url_candidates_and_iframe_unwrapping() -> None:
         "https://p.imgso.co?url=https%3A%2F%2Fcdn.imgso.co%2FivjUTtGyl.mp4&autoplay=true"
     )
     assert iframe_media == ["https://cdn.imgso.co/ivjUTtGyl.mp4"]
+
+
+def test_meta_parser_handles_reversed_attribute_order() -> None:
+    reversed_html = """
+    <html>
+      <head>
+        <meta content="https://cdn.example.com/hero.jpg" property="og:image" />
+        <meta content="https://cdn.example.com/clip.mp4" property="og:video:secure_url" />
+      </head>
+    </html>
+    """
+    _, images = extract_images_from_html("https://example.com/post", reversed_html)
+    assert [i.url for i in images] == ["https://cdn.example.com/hero.jpg"]
+
+    _, formats = extract_media_from_html("https://example.com/post", reversed_html)
+    assert any(f.direct_url == "https://cdn.example.com/clip.mp4" for f in formats)
+
+
+def test_cdp_pump_events_tracks_final_redirect_document_status() -> None:
+    import json
+    from video_downloader.cdp_browser import _pump_events
+
+    class _FakeWS:
+        def __init__(self) -> None:
+            self._msgs = [
+                json.dumps({
+                    "method": "Network.responseReceived",
+                    "params": {"type": "Document", "response": {"url": "https://a.test/old", "status": 302, "headers": {}}},
+                }),
+                json.dumps({
+                    "method": "Network.responseReceived",
+                    "params": {"type": "Document", "response": {"url": "https://a.test/final", "status": 403, "headers": {"content-type": "text/html"}}},
+                }),
+                json.dumps({"method": "Page.loadEventFired", "params": {}}),
+            ]
+
+        def recv(self, timeout=0.25):
+            if not self._msgs:
+                raise TimeoutError()
+            return self._msgs.pop(0)
+
+    nav_state = {"status": None, "url": "https://a.test/old", "loaded": False}
+    _pump_events(_FakeWS(), 1.0, [], nav_state, stop_on_load=True)
+    assert nav_state["status"] == 403
+    assert nav_state["url"] == "https://a.test/final"
+
+
+def test_postprocess_direct_stream_extracts_mp3_with_ffmpeg(tmp_path: Path, monkeypatch) -> None:
+    from video_downloader.downloader import _postprocess_direct_stream
+    from video_downloader.models import DownloadRequest
+
+    src = tmp_path / "demo.mp4"
+    src.write_bytes(b"fake-mp4-bytes")
+
+    captured_cmd: list[str] = []
+
+    class _FakeProc:
+        returncode = 0
+        stderr = ""
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmd.extend(cmd)
+        Path(cmd[-1]).write_bytes(b"fake-mp3-bytes")
+        return _FakeProc()
+
+    monkeypatch.setattr("video_downloader.downloader.resolve_ffmpeg_path", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("video_downloader.downloader.subprocess.run", _fake_run)
+
+    req = DownloadRequest(
+        url="https://example.com/demo",
+        output_dir=tmp_path,
+        format_selector="bestaudio/best",
+        merge_output_format="mp3",
+    )
+    out = _postprocess_direct_stream(src, req, tmp_path, on_progress=None)
+    assert out.suffix == ".mp3"
+    assert out.exists()
+    assert not src.exists()
+    assert "-vn" in captured_cmd and "libmp3lame" in captured_cmd

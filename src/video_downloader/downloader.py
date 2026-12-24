@@ -5,12 +5,14 @@ from __future__ import annotations
 import importlib.util
 import re
 import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+from urllib.request import Request
 
 from video_downloader.models import (
     AuthConfig,
@@ -20,7 +22,7 @@ from video_downloader.models import (
     VideoFormat,
     VideoInfo,
 )
-from video_downloader.sniffer import extract_media_from_html, sniff_webpage_media
+from video_downloader.sniffer import _urllib_urlopen, extract_media_from_html, sniff_webpage_media
 
 _IGNORED_EXTENSIONS = {"mhtml", "jpg", "jpeg", "png", "webp", "vtt", "srt", "ass"}
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
@@ -562,10 +564,8 @@ def _download_direct_stream(
         chunk_iter = resp.iter_content(chunk_size=128 * 1024)
         close_fn = resp.close
     else:
-        from urllib.request import Request, urlopen
-
         req = Request(target_url, headers=headers)
-        resp = urlopen(req, timeout=30)
+        resp = _urllib_urlopen(req, proxy=proxy, timeout=30)
         ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ct in {"text/html", "application/xhtml+xml"}:
             resp.close()
@@ -585,10 +585,21 @@ def _download_direct_stream(
         chunk_iter = _urllib_chunks()
         close_fn = resp.close
 
+    # Guess the raw stream extension from Content-Type (never pretend raw video bytes are .mp3/.m4a).
+    source_ext_map = {
+        "video/mp4": "mp4",
+        "video/webm": "webm",
+        "video/quicktime": "mov",
+        "video/x-matroska": "mkv",
+        "audio/mpeg": "mp3",
+        "audio/mp4": "m4a",
+        "audio/aac": "m4a",
+    }
+    guessed_source_ext = source_ext_map.get(ct, "mp4")
+
     filename = _extract_filename_from_disposition(cd) or Path(unquote(urlparse(final_url).path)).name
     if not filename or "." not in filename:
-        ext = request.merge_output_format if request.merge_output_format not in {"", "auto"} else "mp4"
-        filename = f"video_{int(time.time())}.{ext}"
+        filename = f"video_{int(time.time())}.{guessed_source_ext}"
     filename = re.sub(r'[\\/:*?"<>|]+', "_", filename)
     dest_path = make_unique_filepath(output_dir, filename)
 
@@ -634,7 +645,57 @@ def _download_direct_stream(
         except Exception:
             pass
 
-    return dest_path
+    return _postprocess_direct_stream(dest_path, request, output_dir, on_progress)
+
+
+def _postprocess_direct_stream(
+    source_path: Path,
+    request: DownloadRequest,
+    output_dir: Path,
+    on_progress: Callable[[DownloadProgress], None] | None,
+) -> Path:
+    """Convert or remux a directly downloaded stream when the user requested MP3/M4A or another container."""
+    target_fmt = request.merge_output_format.lower().strip()
+    if not target_fmt or target_fmt == "auto":
+        return source_path
+
+    current_ext = source_path.suffix.lstrip(".").lower()
+    if current_ext == target_fmt:
+        return source_path
+
+    ffmpeg_path = resolve_ffmpeg_path()
+    if not ffmpeg_path:
+        if target_fmt in {"mp3", "m4a"}:
+            raise RuntimeError("未检测到 ffmpeg，无法将直链视频转换为音频格式。")
+        return source_path
+
+    target_path = make_unique_filepath(output_dir, f"{source_path.stem}.{target_fmt}")
+    if on_progress:
+        on_progress(
+            DownloadProgress(
+                status="postprocessing",
+                percent=100.0,
+                filename=str(target_path),
+                message=f"正在使用 ffmpeg 转换为 {target_fmt.upper()}...",
+            )
+        )
+
+    if target_fmt == "mp3":
+        cmd = [ffmpeg_path, "-y", "-i", str(source_path), "-vn", "-c:a", "libmp3lame", "-b:a", "320k", str(target_path)]
+    elif target_fmt == "m4a":
+        cmd = [ffmpeg_path, "-y", "-i", str(source_path), "-vn", "-c:a", "aac", "-b:a", "192k", str(target_path)]
+    else:
+        cmd = [ffmpeg_path, "-y", "-i", str(source_path), "-c", "copy", str(target_path)]
+
+    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0 or not target_path.exists():
+        target_path.unlink(missing_ok=True)
+        if target_fmt in {"mp3", "m4a"}:
+            raise RuntimeError(f"ffmpeg 音频提取失败：{(proc.stderr or '').strip()[:200]}")
+        return source_path
+
+    source_path.unlink(missing_ok=True)
+    return target_path
 
 
 def _download_with_sniff_fallback(

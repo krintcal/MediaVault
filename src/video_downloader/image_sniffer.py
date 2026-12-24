@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import html
 import re
-import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
-
-_THREAD_LOCAL = threading.local()
+from urllib.request import Request
 
 from video_downloader.models import ImageBatchProgress, ImageItem, ImageScanResult, NetworkConfig
 from video_downloader.sniffer import (
     _DEFAULT_USER_AGENT,
     _TITLE_RE,
     _has_curl_cffi,
+    _urllib_urlopen,
+    extract_meta_contents,
     find_system_chromium,
     is_antibot_challenge,
 )
@@ -143,8 +143,9 @@ def extract_images_from_html(page_url: str, page_html: str) -> tuple[str, list[I
             )
         )
 
-    # 1. OpenGraph / Twitter hero images first
-    for meta_url in _META_IMG_RE.findall(page_html):
+    # 1. OpenGraph / Twitter hero images first (attribute-order independent via HTMLParser)
+    meta_img_keys = {"og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"}
+    for meta_url in extract_meta_contents(page_html, meta_img_keys):
         _add(meta_url)
 
     # 2. <picture><source srcset=...>
@@ -302,10 +303,8 @@ def sniff_webpage_images(
         if not content_type.startswith("image/"):
             body_text = resp.text
     else:
-        from urllib.request import Request, urlopen
-
         req = Request(cleaned, headers=headers)
-        with urlopen(req, timeout=20) as resp:
+        with _urllib_urlopen(req, proxy=proxy, timeout=20) as resp:
             status_code = getattr(resp, "status", None)
             content_type = (resp.headers.get("Content-Type") or "").lower()
             final_url = resp.geturl() or cleaned
@@ -353,40 +352,46 @@ def sniff_webpage_images(
     )
 
 
-def _get_curl_session():
-    """Return a thread-local curl_cffi Session for HTTP/2 Keep-Alive connection reuse."""
-    session = getattr(_THREAD_LOCAL, "curl_session", None)
-    if session is None:
-        from curl_cffi import requests as curl_requests
-
-        session = curl_requests.Session(impersonate="chrome")
-        _THREAD_LOCAL.curl_session = session
-    return session
-
-
-def fetch_image_bytes(url: str, referer: str = "", proxy: str = "", timeout: int = 12) -> tuple[bytes, str]:
-    """Download raw bytes and Content-Type of a single image URL using pooled connections."""
+def fetch_image_bytes(
+    url: str,
+    referer: str = "",
+    proxy: str = "",
+    timeout: int = 12,
+    session=None,
+) -> tuple[bytes, str]:
+    """Download raw bytes and Content-Type of a single image URL cleanly without leaking sessions."""
     headers = {"User-Agent": _DEFAULT_USER_AGENT}
     if referer:
         headers["Referer"] = referer
     proxies = {"http": proxy, "https": proxy} if proxy else None
 
     if _has_curl_cffi():
-        session = _get_curl_session()
-        resp = session.get(
-            url,
-            headers=headers,
-            proxies=proxies,
-            timeout=timeout,
-            allow_redirects=True,
-        )
-        resp.raise_for_status()
-        return resp.content, (resp.headers.get("content-type") or "")
+        if session is not None:
+            resp = session.get(
+                url,
+                headers=headers,
+                proxies=proxies,
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            resp.raise_for_status()
+            return resp.content, (resp.headers.get("content-type") or "")
 
-    from urllib.request import Request, urlopen
+        from curl_cffi import requests as curl_requests
+
+        with curl_requests.Session(impersonate="chrome") as temp_session:
+            resp = temp_session.get(
+                url,
+                headers=headers,
+                proxies=proxies,
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            resp.raise_for_status()
+            return resp.content, (resp.headers.get("content-type") or "")
 
     req = Request(url, headers=headers)
-    with urlopen(req, timeout=timeout) as resp:
+    with _urllib_urlopen(req, proxy=proxy, timeout=timeout) as resp:
         return resp.read(), (resp.headers.get("Content-Type") or "")
 
 

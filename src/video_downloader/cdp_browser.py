@@ -48,10 +48,16 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _wait_for_cdp_target(port: int, timeout: float = 10.0) -> str:
+def _wait_for_cdp_target(
+    port: int,
+    proc: subprocess.Popen | None = None,
+    timeout: float = 10.0,
+) -> str:
     deadline = time.monotonic() + timeout
     url = f"http://127.0.0.1:{port}/json/list"
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"本机 Chrome 启动异常退出（退出码 {proc.returncode}）。")
         try:
             with urlopen(url, timeout=1.5) as resp:
                 targets = json.loads(resp.read().decode("utf-8"))
@@ -114,7 +120,7 @@ def _pump_events(
             headers = {str(k).lower(): str(v) for k, v in (resp_obj.get("headers") or {}).items()}
             ct = headers.get("content-type", "")
             cd = headers.get("content-disposition", "")
-            if params.get("type") == "Document" and nav_state.get("status") is None:
+            if params.get("type") == "Document":
                 nav_state["status"] = status
                 nav_state["url"] = resp_url
             if resp_url:
@@ -158,7 +164,7 @@ def inspect_page_via_cdp(
     dom_images: list[dict[str, Any]] = []
 
     try:
-        ws_url = _wait_for_cdp_target(port, timeout=10.0)
+        ws_url = _wait_for_cdp_target(port, proc=proc, timeout=10.0)
         with ws_connect(ws_url, max_size=16 * 1024 * 1024) as ws:
             seq = 1
             _cdp_send(ws, seq, "Network.enable")

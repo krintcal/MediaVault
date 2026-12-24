@@ -5,7 +5,6 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.request import Request, urlopen
 
 from PySide6.QtCore import QThread, Signal
 
@@ -55,26 +54,32 @@ class ParseWorker(QThread):
 
 
 class ThumbnailWorker(QThread):
-    """Fetches a single video thumbnail image in a background thread."""
+    """Fetches a single video thumbnail or preview image in a background thread (proxy-aware)."""
 
     loaded = Signal(bytes)
+    failed = Signal()
 
-    def __init__(self, thumbnail_url: str) -> None:
+    def __init__(self, image_url: str, referer: str = "", proxy: str = "", timeout: int = 10) -> None:
         super().__init__()
-        self._thumbnail_url = thumbnail_url
+        self._image_url = image_url
+        self._referer = referer
+        self._proxy = proxy
+        self._timeout = timeout
 
     def run(self) -> None:
         try:
-            req = Request(
-                self._thumbnail_url,
-                headers={"User-Agent": "Mozilla/5.0"},
+            data, _ = fetch_image_bytes(
+                self._image_url,
+                referer=self._referer,
+                proxy=self._proxy,
+                timeout=self._timeout,
             )
-            with urlopen(req, timeout=8) as resp:
-                data = resp.read()
             if data:
                 self.loaded.emit(data)
+            else:
+                self.failed.emit()
         except Exception:
-            return
+            self.failed.emit()
 
 
 class DownloadWorker(QThread):
@@ -132,14 +137,15 @@ class ImageScanWorker(QThread):
 
 
 class ImageThumbBatchWorker(QThread):
-    """Concurrently loads thumbnail previews for discovered gallery images."""
+    """Concurrently loads thumbnail previews for discovered gallery images with fast cancellation."""
 
-    thumb_ready = Signal(str, bytes)  # (image_url, raw_bytes)
+    thumb_ready = Signal(int, str, bytes)  # (generation, image_url, raw_bytes)
 
-    def __init__(self, items: list[ImageItem], proxy: str = "") -> None:
+    def __init__(self, items: list[ImageItem], proxy: str = "", generation: int = 0) -> None:
         super().__init__()
         self._items = items[:60]  # cap preview prefetch for snappy UI
         self._proxy = proxy
+        self._generation = generation
         self._stop_event = threading.Event()
 
     def stop(self) -> None:
@@ -152,26 +158,31 @@ class ImageThumbBatchWorker(QThread):
             try:
                 data, _ = fetch_image_bytes(item.url, referer=item.referer, proxy=self._proxy, timeout=8)
                 if data and not self._stop_event.is_set():
-                    self.thumb_ready.emit(item.url, data)
+                    self.thumb_ready.emit(self._generation, item.url, data)
             except Exception:
                 return
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        pool = ThreadPoolExecutor(max_workers=6)
+        try:
             futures = [pool.submit(_load_one, item) for item in self._items]
             for fut in futures:
                 if self._stop_event.is_set():
                     break
                 try:
-                    fut.result()
+                    fut.result(timeout=9)
                 except Exception:
                     pass
+        finally:
+            # Do not block waiting for in-flight HTTP requests when cancelled.
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 class ImageDownloadWorker(QThread):
-    """Concurrently downloads selected images to disk."""
+    """Concurrently downloads selected images to disk with dedicated cancellation signal."""
 
     progress = Signal(object)  # ImageBatchProgress
     finished_ok = Signal(int, int, str)  # (succeeded, failed, folder_path)
+    cancelled = Signal(int, int, str)  # (succeeded, failed, folder_path)
     failed = Signal(str)
 
     def __init__(
@@ -201,6 +212,9 @@ class ImageDownloadWorker(QThread):
                 on_progress=self.progress.emit,
                 is_cancelled=self._cancel_event.is_set,
             )
-            self.finished_ok.emit(ok, err, str(folder))
+            if self._cancel_event.is_set():
+                self.cancelled.emit(ok, err, str(folder))
+            else:
+                self.finished_ok.emit(ok, err, str(folder))
         except Exception as exc:
             self.failed.emit(strip_ansi(str(exc)))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import plistlib
 import shutil
 import subprocess
@@ -11,8 +12,12 @@ from pathlib import Path
 
 import imageio_ffmpeg
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from video_downloader import __version__
+
 APP_NAME = "MediaVault"
-VERSION = "0.8.1"
+VERSION = __version__
+ARCH = platform.machine() or "arm64"
 BUNDLE_ID = "com.local.mediavault"
 
 _EXCLUDED_MODULES = [
@@ -210,7 +215,7 @@ def main() -> int:
     print("Trimming unused Qt translations and plugins...")
     _trim_app_bundle(app_path)
 
-    pkg_path = dist_dir / f"{APP_NAME}-{VERSION}-arm64.pkg"
+    pkg_path = dist_dir / f"{APP_NAME}-{VERSION}-{ARCH}.pkg"
     print("Creating macOS .pkg installer...")
     create_pkg(app_path, pkg_path, build_dir)
 

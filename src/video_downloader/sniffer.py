@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+from html.parser import HTMLParser
 import importlib.util
 import re
 import shutil
@@ -10,6 +11,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.request import ProxyHandler, Request, build_opener
 
 from video_downloader.models import NetworkConfig, VideoFormat, VideoInfo
 
@@ -69,6 +71,43 @@ _ANTIBOT_HTML_MARKERS = (
     "hcaptcha.com",
     "_cf_chl_opt",
 )
+
+
+def _urllib_urlopen(req: Request, proxy: str = "", timeout: int = 20):
+    """Open a urllib Request honoring an optional HTTP/HTTPS proxy."""
+    if proxy:
+        opener = build_opener(ProxyHandler({"http": proxy, "https": proxy}))
+        return opener.open(req, timeout=timeout)
+    opener = build_opener()
+    return opener.open(req, timeout=timeout)
+
+
+class _MetaTagParser(HTMLParser):
+    """Attribute-order-independent <meta> tag extractor."""
+
+    def __init__(self, target_keys: set[str]) -> None:
+        super().__init__()
+        self._targets = target_keys
+        self.values: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "meta":
+            return
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs if k}
+        key = (attr_map.get("property") or attr_map.get("name") or "").lower()
+        content = attr_map.get("content", "")
+        if key in self._targets and content:
+            self.values.append(html.unescape(content))
+
+
+def extract_meta_contents(page_html: str, target_keys: set[str]) -> list[str]:
+    """Extract `content` values of <meta> tags matching `target_keys` in any attribute order."""
+    parser = _MetaTagParser(target_keys)
+    try:
+        parser.feed(page_html)
+    except Exception:
+        pass
+    return parser.values
 
 
 def _has_curl_cffi() -> bool:
@@ -228,10 +267,9 @@ def _probe_direct_media_url(
             cd = resp.headers.get("content-disposition") or ""
             final = str(resp.url or url)
         else:
-            from urllib.request import Request, urlopen
-
+            proxy_str = (proxies or {}).get("https") or (proxies or {}).get("http") or ""
             req = Request(url, headers=headers)
-            with urlopen(req, timeout=10) as resp:
+            with _urllib_urlopen(req, proxy=proxy_str, timeout=10) as resp:
                 status = getattr(resp, "status", 200)
                 ct = (resp.headers.get("Content-Type") or "").lower()
                 cd = resp.headers.get("Content-Disposition") or ""
@@ -296,7 +334,17 @@ def extract_media_from_html(page_url: str, page_html: str) -> tuple[str, list[Vi
 
     normalized_html = page_html.replace("\\/", "/")
     raw_candidates: list[str] = []
-    for pattern in (_VIDEO_SRC_RE, _META_VIDEO_RE, _DIRECT_MEDIA_URL_RE, _RELATIVE_MEDIA_URL_RE):
+    meta_video_keys = {"og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"}
+    for match in extract_meta_contents(page_html, meta_video_keys):
+        candidate = match.strip()
+        if not candidate or candidate.startswith(("blob:", "data:")):
+            continue
+        resolved = urljoin(page_url, candidate)
+        parsed = urlparse(resolved)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            raw_candidates.append(resolved)
+
+    for pattern in (_VIDEO_SRC_RE, _DIRECT_MEDIA_URL_RE, _RELATIVE_MEDIA_URL_RE):
         for match in pattern.findall(normalized_html):
             candidate = html.unescape(match).strip()
             if not candidate or candidate.startswith("blob:") or candidate.startswith("data:"):
@@ -511,10 +559,8 @@ def sniff_webpage_media(
         if not (content_type.startswith("video/") or "mpegurl" in content_type):
             body_text = resp.text
     else:
-        from urllib.request import Request, urlopen
-
         req = Request(page_url, headers=headers)
-        with urlopen(req, timeout=20) as resp:
+        with _urllib_urlopen(req, proxy=proxy, timeout=20) as resp:
             status_code = getattr(resp, "status", None)
             content_type = (resp.headers.get("Content-Type") or "").lower()
             final_url = resp.geturl() or page_url
