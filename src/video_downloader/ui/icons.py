@@ -17,8 +17,9 @@ _ICON_SVGS: dict[str, str] = {
       <path d="M21 15.5l-4.5-4.5-6 6-2.5-2.5L3 19"/>
     </svg>""",
     "history": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <circle cx="12" cy="12" r="8.5"/>
-      <path d="M12 7.5V12l3 2"/>
+      <path d="M12 4v11"/>
+      <path d="M7.5 11.5L12 16l4.5-4.5"/>
+      <path d="M4 17.5v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1"/>
     </svg>""",
     "settings": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
       <circle cx="12" cy="12" r="3"/>
@@ -31,9 +32,10 @@ _ICON_SVGS: dict[str, str] = {
       <path d="M44 72L62 54L74 66L84 56L100 72" stroke="{accent}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
     </svg>""",
     "empty_history": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 96" fill="none">
-      <circle cx="60" cy="48" r="30" fill="{accent}" fill-opacity="0.10" stroke="{accent}" stroke-width="2.4"/>
-      <path d="M60 32V48L72 56" stroke="{accent}" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
-      <circle cx="60" cy="48" r="3.5" fill="{accent}"/>
+      <rect x="20" y="18" width="80" height="58" rx="12" fill="{accent}" fill-opacity="0.10" stroke="{accent}" stroke-width="2.4"/>
+      <path d="M60 31v22" stroke="{accent}" stroke-width="2.8" stroke-linecap="round"/>
+      <path d="M51 45l9 9 9-9" stroke="{accent}" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M42 62h36" stroke="{accent}" stroke-opacity="0.55" stroke-width="2.6" stroke-linecap="round"/>
     </svg>""",
     "empty_video": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 96" fill="none">
       <rect x="16" y="16" width="88" height="58" rx="14" fill="{accent}" fill-opacity="0.10" stroke="{accent}" stroke-width="2.4"/>

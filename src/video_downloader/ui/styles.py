@@ -1,4 +1,8 @@
-"""Three stylized art themes (Obsidian Studio, Frosted Studio, Warm Film) for MediaVault."""
+"""Three stylized art themes (Obsidian Studio, Frosted Studio, Warm Film) for MediaVault.
+
+Design tokens follow strict single-accent discipline, WCAG AA contrast across light/dark modes,
+and a locked 3-tier corner-radius scale (12px containers, 8px interactive controls, 6px pills).
+"""
 
 from __future__ import annotations
 
@@ -22,8 +26,8 @@ class ThemePalette:
     text_secondary: str
     text_muted: str
     accent: str
-    accent_end: str
     accent_hover: str
+    accent_pressed: str
     accent_soft: str
     accent_border: str
     danger: str
@@ -38,7 +42,7 @@ class ThemePalette:
     warn_text: str
     warn_border: str
     progress_track: str
-    shadow_alpha: int
+    pressed_bg: str
 
 
 THEMES: dict[str, ThemePalette] = {
@@ -55,13 +59,13 @@ THEMES: dict[str, ThemePalette] = {
         text_primary="#f1f5f9",
         text_secondary="#cbd5e1",
         text_muted="#7c90b0",
-        accent="#38bdf8",
-        accent_end="#6366f1",
-        accent_hover="#0ea5e9",
-        accent_soft="rgba(56, 189, 248, 0.14)",
-        accent_border="rgba(56, 189, 248, 0.42)",
+        accent="#0ea5e9",
+        accent_hover="#38bdf8",
+        accent_pressed="#0284c7",
+        accent_soft="rgba(14, 165, 233, 0.14)",
+        accent_border="rgba(14, 165, 233, 0.42)",
         danger="#f87171",
-        danger_bg="rgba(248, 113, 113, 0.12)",
+        danger_bg="rgba(248, 113, 113, 0.14)",
         danger_border="rgba(248, 113, 113, 0.40)",
         pill_bg="#1b2844",
         pill_border="#2a3d63",
@@ -72,7 +76,7 @@ THEMES: dict[str, ThemePalette] = {
         warn_text="#fbbf24",
         warn_border="rgba(251, 191, 36, 0.35)",
         progress_track="#1e2d4a",
-        shadow_alpha=95,
+        pressed_bg="#233456",
     ),
     "frosted": ThemePalette(
         key="frosted",
@@ -87,9 +91,9 @@ THEMES: dict[str, ThemePalette] = {
         text_primary="#0f172a",
         text_secondary="#334155",
         text_muted="#64748b",
-        accent="#3b82f6",
-        accent_end="#4f46e5",
-        accent_hover="#2563eb",
+        accent="#007aff",
+        accent_hover="#0066d6",
+        accent_pressed="#0055b3",
         accent_soft="#eff6ff",
         accent_border="#bfdbfe",
         danger="#dc2626",
@@ -104,7 +108,7 @@ THEMES: dict[str, ThemePalette] = {
         warn_text="#b45309",
         warn_border="#fde68a",
         progress_track="#e2e8f0",
-        shadow_alpha=24,
+        pressed_bg="#e2e8f0",
     ),
     "warm_film": ThemePalette(
         key="warm_film",
@@ -119,11 +123,11 @@ THEMES: dict[str, ThemePalette] = {
         text_primary="#1c1917",
         text_secondary="#44403c",
         text_muted="#78716c",
-        accent="#ea580c",
-        accent_end="#d97706",
-        accent_hover="#c2410c",
+        accent="#c2410c",
+        accent_hover="#9a3412",
+        accent_pressed="#7c2d12",
         accent_soft="#fff7ed",
-        accent_border="#fed7aa",
+        accent_border="#fdba74",
         danger="#b91c1c",
         danger_bg="#fef2f2",
         danger_border="#fca5a5",
@@ -136,7 +140,7 @@ THEMES: dict[str, ThemePalette] = {
         warn_text="#92400e",
         warn_border="#fcd34d",
         progress_track="#e7ddd0",
-        shadow_alpha=26,
+        pressed_bg="#e8dfd2",
     ),
 }
 
@@ -170,22 +174,23 @@ QWidget {{
     color: {t.text_primary};
 }}
 
+/* --- Tier 1: Containers (12px radius) --- */
 QFrame#sidebar {{
     background-color: {t.sidebar_bg};
     border: 1px solid {t.card_border};
-    border-radius: 16px;
+    border-radius: 12px;
 }}
 
 QFrame#card {{
     background-color: {t.card_bg};
     border: 1px solid {t.card_border};
-    border-radius: 14px;
+    border-radius: 12px;
 }}
 
 QFrame#heroBar {{
     background-color: {t.card_bg};
-    border: 1.5px solid {t.card_border};
-    border-radius: 14px;
+    border: 1px solid {t.card_border};
+    border-radius: 12px;
 }}
 
 QFrame#divider {{
@@ -195,15 +200,17 @@ QFrame#divider {{
 }}
 
 QFrame#footerBar {{
-    background-color: {t.card_bg};
-    border: 1px solid {t.card_border};
-    border-radius: 12px;
+    background-color: transparent;
+    border: none;
+    border-top: 1px solid {t.card_border};
+    border-radius: 0px;
 }}
 
+/* --- Tier 2: Interactive Controls (8px radius) --- */
 QPushButton#sidebarNav {{
     background-color: transparent;
     border: 1px solid transparent;
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 0 12px;
     text-align: left;
     color: {t.text_secondary};
@@ -215,6 +222,10 @@ QPushButton#sidebarNav:hover {{
     color: {t.text_primary};
 }}
 
+QPushButton#sidebarNav:pressed {{
+    background-color: {t.pressed_bg};
+}}
+
 QPushButton#sidebarNav:checked {{
     background-color: {t.accent_soft};
     border: 1px solid {t.accent_border};
@@ -222,12 +233,13 @@ QPushButton#sidebarNav:checked {{
     font-weight: 600;
 }}
 
+/* --- Tier 3: Chips & Pills (6px radius) --- */
 QPushButton#themeChip {{
     background-color: {t.pill_bg};
     border: 1px solid {t.pill_border};
-    border-radius: 8px;
-    padding: 0 8px;
-    font-size: 11px;
+    border-radius: 6px;
+    padding: 0 10px;
+    font-size: 12px;
     font-weight: 600;
     color: {t.text_secondary};
 }}
@@ -235,6 +247,10 @@ QPushButton#themeChip {{
 QPushButton#themeChip:hover {{
     border-color: {t.accent_border};
     color: {t.text_primary};
+}}
+
+QPushButton#themeChip:pressed {{
+    background-color: {t.pressed_bg};
 }}
 
 QPushButton#themeChip:checked {{
@@ -259,8 +275,8 @@ QLabel#versionPill {{
     background-color: {t.accent_soft};
     color: {t.accent};
     border: 1px solid {t.accent_border};
-    border-radius: 8px;
-    padding: 1px 7px;
+    border-radius: 6px;
+    padding: 2px 8px;
     font-size: 11px;
     font-weight: 600;
 }}
@@ -287,12 +303,18 @@ QLabel#metaText {{
     color: {t.text_muted};
 }}
 
+QLabel#errorText {{
+    font-size: 12px;
+    color: {t.danger};
+    font-weight: 500;
+}}
+
 QLabel#badgePill {{
     background-color: {t.pill_bg};
     color: {t.text_secondary};
     border: 1px solid {t.pill_border};
-    border-radius: 8px;
-    padding: 2px 9px;
+    border-radius: 6px;
+    padding: 2px 8px;
     font-size: 11px;
     font-weight: 500;
 }}
@@ -301,8 +323,8 @@ QLabel#statusOkPill {{
     background-color: {t.ok_bg};
     color: {t.ok_text};
     border: 1px solid {t.ok_border};
-    border-radius: 8px;
-    padding: 3px 10px;
+    border-radius: 6px;
+    padding: 3px 9px;
     font-size: 12px;
     font-weight: 600;
 }}
@@ -311,8 +333,18 @@ QLabel#statusWarnPill {{
     background-color: {t.warn_bg};
     color: {t.warn_text};
     border: 1px solid {t.warn_border};
-    border-radius: 8px;
-    padding: 3px 10px;
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QLabel#statusErrorPill {{
+    background-color: {t.danger_bg};
+    color: {t.danger};
+    border: 1px solid {t.danger_border};
+    border-radius: 6px;
+    padding: 3px 9px;
     font-size: 12px;
     font-weight: 600;
 }}
@@ -320,14 +352,14 @@ QLabel#statusWarnPill {{
 QLabel#thumbnailBox {{
     background-color: {t.input_bg};
     border: 1px solid {t.card_border};
-    border-radius: 10px;
+    border-radius: 8px;
     color: {t.text_muted};
 }}
 
 QLineEdit {{
     background-color: {t.input_bg};
     border: 1px solid {t.input_border};
-    border-radius: 9px;
+    border-radius: 8px;
     padding: 0 11px;
     color: {t.text_primary};
     selection-background-color: {t.accent};
@@ -335,24 +367,23 @@ QLineEdit {{
 }}
 
 QLineEdit:focus {{
-    border: 1.5px solid {t.accent};
+    border: 1px solid {t.accent};
 }}
 
 QLineEdit:disabled {{
-    opacity: 0.6;
     color: {t.text_muted};
 }}
 
 QComboBox {{
     background-color: {t.input_bg};
     border: 1px solid {t.input_border};
-    border-radius: 9px;
+    border-radius: 8px;
     padding: 0 30px 0 11px;
     color: {t.text_primary};
 }}
 
 QComboBox:focus {{
-    border: 1.5px solid {t.accent};
+    border: 1px solid {t.accent};
 }}
 
 QComboBox:disabled {{
@@ -376,18 +407,18 @@ QComboBox::down-arrow {{
 QComboBox QAbstractItemView {{
     background-color: {t.card_bg};
     border: 1px solid {t.input_border};
-    border-radius: 10px;
+    border-radius: 8px;
     color: {t.text_primary};
     selection-background-color: {t.accent_soft};
     selection-color: {t.accent};
-    padding: 5px;
+    padding: 4px;
     outline: 0;
 }}
 
 QComboBox QAbstractItemView::item {{
     min-height: 30px;
     padding: 4px 10px;
-    border-radius: 7px;
+    border-radius: 6px;
     border: none;
     background-color: transparent;
 }}
@@ -424,7 +455,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
 QPushButton {{
     background-color: {t.input_bg};
     border: 1px solid {t.input_border};
-    border-radius: 9px;
+    border-radius: 8px;
     padding: 0 14px;
     font-weight: 500;
     color: {t.text_primary};
@@ -435,13 +466,17 @@ QPushButton:hover {{
     border-color: {t.accent_border};
 }}
 
+QPushButton:pressed {{
+    background-color: {t.pressed_bg};
+}}
+
 QPushButton:disabled {{
     color: {t.text_muted};
     border-color: {t.card_border};
 }}
 
 QPushButton#primaryButton {{
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {t.accent}, stop:1 {t.accent_end});
+    background-color: {t.accent};
     border: none;
     color: #ffffff;
     font-weight: 600;
@@ -449,6 +484,10 @@ QPushButton#primaryButton {{
 
 QPushButton#primaryButton:hover {{
     background-color: {t.accent_hover};
+}}
+
+QPushButton#primaryButton:pressed {{
+    background-color: {t.accent_pressed};
 }}
 
 QPushButton#primaryButton:disabled {{
@@ -464,6 +503,11 @@ QPushButton#dangerButton {{
 
 QPushButton#dangerButton:hover {{
     background-color: {t.danger_bg};
+}}
+
+QPushButton#dangerButton:pressed {{
+    background-color: {t.danger_bg};
+    border-color: {t.danger};
 }}
 
 QPushButton#dangerButton:disabled {{
@@ -483,10 +527,14 @@ QPushButton#ghostButton:hover {{
     color: {t.accent};
 }}
 
+QPushButton#ghostButton:pressed {{
+    color: {t.accent_pressed};
+}}
+
 QFrame#stepperBox {{
     background-color: {t.input_bg};
     border: 1px solid {t.input_border};
-    border-radius: 9px;
+    border-radius: 8px;
 }}
 
 QPushButton#stepperBtn {{
@@ -504,6 +552,10 @@ QPushButton#stepperBtn:hover {{
     color: {t.accent};
 }}
 
+QPushButton#stepperBtn:pressed {{
+    background-color: {t.pressed_bg};
+}}
+
 QLabel#stepperValue {{
     font-size: 13px;
     font-weight: 600;
@@ -513,20 +565,20 @@ QLabel#stepperValue {{
 QProgressBar {{
     background-color: {t.progress_track};
     border: none;
-    border-radius: 5px;
-    height: 10px;
+    border-radius: 4px;
+    height: 8px;
     text-align: center;
 }}
 
 QProgressBar::chunk {{
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {t.accent}, stop:1 {t.accent_end});
-    border-radius: 5px;
+    background-color: {t.accent};
+    border-radius: 4px;
 }}
 
 QPlainTextEdit {{
     background-color: {t.input_bg};
     border: 1px solid {t.card_border};
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 8px 10px;
     font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     font-size: 12px;
@@ -544,14 +596,14 @@ QListWidget#imageGallery {{
 QListWidget#imageGallery::item {{
     background-color: {t.card_bg};
     border: 1px solid {t.card_border};
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 6px;
     margin: 4px;
     color: {t.text_primary};
 }}
 
 QListWidget#imageGallery::item:selected {{
-    border: 1.5px solid {t.accent};
+    border: 1px solid {t.accent};
     background-color: {t.accent_soft};
     color: {t.accent};
 }}

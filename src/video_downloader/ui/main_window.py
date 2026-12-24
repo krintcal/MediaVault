@@ -1,4 +1,4 @@
-"""Main application window for MediaVault v0.5.0 (Progressive Studio UX + Clean Sidebar)."""
+"""Main application window for MediaVault (Progressive Studio UX + Clean Sidebar)."""
 
 from __future__ import annotations
 
@@ -19,12 +19,10 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFrame,
-    QGraphicsDropShadowEffect,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListView,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -108,23 +106,6 @@ def _make_swatch_icon(bg_hex: str, accent_hex: str) -> QIcon:
     painter.drawEllipse(6, 6, 8, 8)
     painter.end()
     return QIcon(pix)
-
-
-def _polish_combobox(combo: QComboBox) -> None:
-    """Eliminate opaque rectangular popup corners and harsh hover frames on Qt6 QComboBox."""
-    view = QListView(combo)
-    view.setUniformItemSizes(True)
-    view.setSpacing(2)
-    combo.setView(view)
-    popup = view.window()
-    if popup is not None:
-        popup.setWindowFlags(
-            Qt.WindowType.Popup
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.NoDropShadowWindowHint
-        )
-        popup.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-    combo.setCursor(Qt.CursorShape.PointingHandCursor)
 
 
 def _short_path(path_str: str, max_len: int = 38) -> str:
@@ -217,7 +198,7 @@ class ImagePreviewDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    """MediaVault v0.5.0 main window with clean sidebar and progressive disclosure UX."""
+    """MediaVault main window with clean sidebar and progressive disclosure UX."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -231,7 +212,6 @@ class MainWindow(QMainWindow):
         if icon_path.exists():
             self.setWindowIcon(QIcon(str(icon_path)))
 
-        self._cards_for_shadow: list[QFrame] = []
         self._nav_buttons: list[tuple[QPushButton, str]] = []
         self._theme_chips: dict[str, QPushButton] = {}
         self._active_workers: set[QThread] = set()
@@ -288,7 +268,6 @@ class MainWindow(QMainWindow):
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(212)
-        self._cards_for_shadow.append(sidebar)
 
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(14, 18, 14, 16)
@@ -416,7 +395,6 @@ class MainWindow(QMainWindow):
         card.setObjectName("card")
         if fixed_v:
             card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._cards_for_shadow.append(card)
         return card
 
     # ------------------------------------------------------------------
@@ -432,7 +410,6 @@ class MainWindow(QMainWindow):
         hero_bar = QFrame()
         hero_bar.setObjectName("heroBar")
         hero_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._cards_for_shadow.append(hero_bar)
         hero_layout = QHBoxLayout(hero_bar)
         hero_layout.setContentsMargins(14, 12, 14, 12)
         hero_layout.setSpacing(10)
@@ -471,19 +448,9 @@ class MainWindow(QMainWindow):
         self.video_empty = EmptyStateWidget(
             "empty_video",
             "准备好抓取你的下一个视频",
-            "支持 B站 · YouTube · 常见公开视频站与网盘分享页\n自动识别高画质、音视频无损合并与音频提取",
+            "粘贴 B站、YouTube、常见公开视频站或网盘分享页链接即可解析\n支持最高画质无损合并与音频提取",
         )
         w_layout.addWidget(self.video_empty)
-
-        caps_row = QHBoxLayout()
-        caps_row.setSpacing(8)
-        caps_row.addStretch()
-        for cap in ("4K / 60fps 合流", "MP4 · MKV · MP3", "轻量动态嗅探", "6 线程分片加速"):
-            pill = QLabel(cap)
-            pill.setObjectName("badgePill")
-            caps_row.addWidget(pill)
-        caps_row.addStretch()
-        w_layout.addLayout(caps_row)
 
         welcome_btn_row = QHBoxLayout()
         welcome_btn_row.addStretch()
@@ -708,7 +675,6 @@ class MainWindow(QMainWindow):
         hero_bar = QFrame()
         hero_bar.setObjectName("heroBar")
         hero_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._cards_for_shadow.append(hero_bar)
         row = QHBoxLayout(hero_bar)
         row.setContentsMargins(14, 12, 14, 12)
         row.setSpacing(10)
@@ -734,9 +700,9 @@ class MainWindow(QMainWindow):
         row.addWidget(self.img_scan_btn)
         layout.addWidget(hero_bar)
 
-        filter_card = self._create_card()
-        filter_layout = QHBoxLayout(filter_card)
-        filter_layout.setContentsMargins(14, 10, 14, 10)
+        filter_bar = QWidget()
+        filter_layout = QHBoxLayout(filter_bar)
+        filter_layout.setContentsMargins(2, 2, 2, 2)
         filter_layout.setSpacing(10)
 
         self.img_ext_combo = CleanComboBox()
@@ -789,7 +755,7 @@ class MainWindow(QMainWindow):
         filter_layout.addWidget(self.img_count_pill)
         filter_layout.addWidget(self.img_select_all_btn)
         filter_layout.addWidget(self.img_clear_sel_btn)
-        layout.addWidget(filter_card)
+        layout.addWidget(filter_bar)
 
         gallery_card = self._create_card(fixed_v=False)
         g_layout = QVBoxLayout(gallery_card)
@@ -878,9 +844,9 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
 
-        top_card = self._create_card()
-        top_row = QHBoxLayout(top_card)
-        top_row.setContentsMargins(16, 10, 16, 10)
+        top_bar = QWidget()
+        top_row = QHBoxLayout(top_bar)
+        top_row.setContentsMargins(2, 2, 2, 2)
         top_row.setSpacing(8)
 
         self._dl_filter_group = QButtonGroup(self)
@@ -915,7 +881,7 @@ class MainWindow(QMainWindow):
 
         top_row.addWidget(self.retry_failed_btn)
         top_row.addWidget(self.clear_history_btn)
-        layout.addWidget(top_card)
+        layout.addWidget(top_bar)
 
         self.history_stack = QStackedWidget()
         empty_card = self._create_card(fixed_v=False)

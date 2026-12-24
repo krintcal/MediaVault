@@ -12,7 +12,7 @@ from pathlib import Path
 import imageio_ffmpeg
 
 APP_NAME = "MediaVault"
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 BUNDLE_ID = "com.local.mediavault"
 
 _EXCLUDED_MODULES = [

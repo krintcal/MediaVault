@@ -306,10 +306,10 @@ class DownloadTaskCard(QFrame):
         self._progress.setFixedHeight(7)
         layout.addWidget(self._progress)
 
-        # Row 4: error banner (shown only when failed)
+        # Row 4: error banner (shown only when failed, theme-aware WCAG AA contrast)
         self._error_lbl = QLabel()
+        self._error_lbl.setObjectName("errorText")
         self._error_lbl.setWordWrap(True)
-        self._error_lbl.setStyleSheet("color: #f87171; font-size: 12px;")
         layout.addWidget(self._error_lbl)
 
         self._action_btn_1.clicked.connect(self._on_btn1)
@@ -345,7 +345,7 @@ class DownloadTaskCard(QFrame):
             "queued": ("排队中", "badgePill"),
             "downloading": (f"下载中 {task.percent:.0f}%", "versionPill"),
             "done": ("已完成", "statusOkPill"),
-            "failed": ("下载失败", "statusWarnPill"),
+            "failed": ("下载失败", "statusErrorPill"),
             "cancelled": ("已取消", "badgePill"),
         }
         pill_text, pill_obj = status_cfg.get(task.status, ("未知", "badgePill"))
