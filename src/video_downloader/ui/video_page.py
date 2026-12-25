@@ -25,13 +25,26 @@ from PySide6.QtWidgets import (
 )
 
 from video_downloader.download_manager import DownloadManager
-from video_downloader.downloader import build_format_selector
-from video_downloader.models import DownloadRequest, VideoFormat, VideoInfo
-from video_downloader.ui.dialogs import CONTROL_HEIGHT, BatchQueueDialog, format_user_error, short_path
+from video_downloader.downloader import build_format_selector, needs_browser_auth_assist
+from video_downloader.models import (
+    DownloadRequest,
+    PlaylistInfo,
+    VideoFormat,
+    VideoInfo,
+    validate_clip_range,
+)
+from video_downloader.ui.dialogs import (
+    CONTROL_HEIGHT,
+    AuthAssistDialog,
+    BatchQueueDialog,
+    PlaylistPickerDialog,
+    format_user_error,
+    short_path,
+)
 from video_downloader.ui.settings_page import SettingsPage
 from video_downloader.ui.styles import ThemePalette
-from video_downloader.ui.widgets import CleanComboBox, EmptyStateWidget
-from video_downloader.workers import ParseWorker, ThumbnailWorker
+from video_downloader.ui.widgets import CleanComboBox, EmptyStateWidget, ToggleSwitch
+from video_downloader.workers import ParseWorker, PlaylistParseWorker, ThumbnailWorker
 
 
 class VideoPage(QWidget):
@@ -53,6 +66,7 @@ class VideoPage(QWidget):
         self._latest_task_id: str | None = None
         self._pending_clipboard_url: str = ""
         self._parse_worker: ParseWorker | None = None
+        self._playlist_worker: PlaylistParseWorker | None = None
         self._thumbnail_worker: ThumbnailWorker | None = None
         self._tracked_workers: set[QThread] = set()
 
@@ -174,6 +188,13 @@ class VideoPage(QWidget):
         for p in (self.source_pill, self.uploader_pill, self.duration_pill, self.formats_pill):
             p.setObjectName("badgePill")
             pill_row.addWidget(p)
+
+        self.open_playlist_btn = QPushButton("展开合集选集...")
+        self.open_playlist_btn.setObjectName("themeChip")
+        self.open_playlist_btn.setFixedHeight(26)
+        self.open_playlist_btn.setVisible(False)
+        self.open_playlist_btn.clicked.connect(self._on_open_playlist_clicked)
+        pill_row.addWidget(self.open_playlist_btn)
         pill_row.addStretch()
 
         meta_col.addWidget(self.video_title_label)
@@ -217,6 +238,74 @@ class VideoPage(QWidget):
         sel_grid.setColumnStretch(0, 3)
         sel_grid.setColumnStretch(1, 2)
         m_layout.addLayout(sel_grid)
+
+        # Collapsible Advanced Options (Subtitles, Cover Thumbnail, Clip Range)
+        adv_header_row = QHBoxLayout()
+        self.toggle_adv_btn = QPushButton("进阶选项（字幕 · 封面 · 裁剪）▾")
+        self.toggle_adv_btn.setObjectName("ghostButton")
+        self.toggle_adv_btn.clicked.connect(self._on_toggle_advanced)
+        adv_header_row.addWidget(self.toggle_adv_btn)
+        adv_header_row.addStretch()
+        m_layout.addLayout(adv_header_row)
+
+        self.adv_panel = QWidget()
+        self.adv_panel.setVisible(False)
+        adv_grid = QGridLayout(self.adv_panel)
+        adv_grid.setContentsMargins(0, 4, 0, 2)
+        adv_grid.setHorizontalSpacing(12)
+        adv_grid.setVerticalSpacing(8)
+
+        sub_lbl = QLabel("字幕")
+        sub_lbl.setObjectName("sectionTitle")
+        self.subtitle_mode_combo = CleanComboBox()
+        self.subtitle_mode_combo.setFixedHeight(32)
+        for text, val in (
+            ("不下载字幕", "none"),
+            ("外挂字幕 (.srt)", "external_srt"),
+            ("外挂字幕 (.vtt)", "external_vtt"),
+            ("内嵌到视频", "embed"),
+        ):
+            self.subtitle_mode_combo.addItem(text, userData=val)
+        self.subtitle_mode_combo.currentIndexChanged.connect(self._sync_advanced_summary)
+
+        sub_lang_lbl = QLabel("语言")
+        sub_lang_lbl.setObjectName("sectionTitle")
+        self.subtitle_lang_combo = CleanComboBox()
+        self.subtitle_lang_combo.setFixedHeight(32)
+        self._reset_subtitle_lang_options([])
+        self.subtitle_lang_combo.currentIndexChanged.connect(self._sync_advanced_summary)
+
+        clip_lbl = QLabel("片段裁剪")
+        clip_lbl.setObjectName("sectionTitle")
+        clip_row = QHBoxLayout()
+        clip_row.setSpacing(6)
+        self.clip_start_input = QLineEdit()
+        self.clip_start_input.setFixedHeight(32)
+        self.clip_start_input.setPlaceholderText("开始 如 00:30")
+        self.clip_start_input.textChanged.connect(self._sync_advanced_summary)
+        dash_lbl = QLabel("-")
+        dash_lbl.setObjectName("metaText")
+        self.clip_end_input = QLineEdit()
+        self.clip_end_input.setFixedHeight(32)
+        self.clip_end_input.setPlaceholderText("结束 如 02:15（留空到结尾）")
+        self.clip_end_input.textChanged.connect(self._sync_advanced_summary)
+        clip_row.addWidget(self.clip_start_input, stretch=1)
+        clip_row.addWidget(dash_lbl)
+        clip_row.addWidget(self.clip_end_input, stretch=1)
+
+        self.save_thumb_cb = ToggleSwitch("同时保存高清封面 (.jpg)", checked=False)
+        self.save_thumb_cb.toggled.connect(self._sync_advanced_summary)
+
+        adv_grid.addWidget(sub_lbl, 0, 0)
+        adv_grid.addWidget(self.subtitle_mode_combo, 0, 1)
+        adv_grid.addWidget(sub_lang_lbl, 0, 2)
+        adv_grid.addWidget(self.subtitle_lang_combo, 0, 3)
+        adv_grid.addWidget(clip_lbl, 1, 0)
+        adv_grid.addLayout(clip_row, 1, 1, 1, 2)
+        adv_grid.addWidget(self.save_thumb_cb, 1, 3)
+        adv_grid.setColumnStretch(1, 2)
+        adv_grid.setColumnStretch(3, 2)
+        m_layout.addWidget(self.adv_panel)
 
         div2 = QFrame()
         div2.setObjectName("divider")
@@ -323,6 +412,37 @@ class VideoPage(QWidget):
 
     def apply_theme(self, theme: ThemePalette) -> None:
         self.video_empty.apply_theme(theme)
+        self.save_thumb_cb.apply_theme(theme)
+
+    def _on_toggle_advanced(self) -> None:
+        show = not self.adv_panel.isVisible()
+        self.adv_panel.setVisible(show)
+        self._sync_advanced_summary()
+
+    def _reset_subtitle_lang_options(self, tracks: list) -> None:
+        self.subtitle_lang_combo.clear()
+        self.subtitle_lang_combo.addItem("双语推荐（中 + 英）", userData=["zh-Hans", "zh-CN", "zh-Hant", "zh", "en"])
+        self.subtitle_lang_combo.addItem("所有可用人工字幕", userData=["all"])
+        for track in tracks:
+            self.subtitle_lang_combo.addItem(track.display_label(), userData=[track.lang])
+
+    def _sync_advanced_summary(self) -> None:
+        tags: list[str] = []
+        sub_mode = str(self.subtitle_mode_combo.currentData() or "none")
+        if sub_mode != "none":
+            sub_map = {"external_srt": "外挂SRT", "external_vtt": "外挂VTT", "embed": "内嵌字幕"}
+            tags.append(sub_map.get(sub_mode, "字幕"))
+        if self.save_thumb_cb.isChecked():
+            tags.append("封面")
+        s_txt = self.clip_start_input.text().strip()
+        e_txt = self.clip_end_input.text().strip()
+        if s_txt or e_txt:
+            tags.append(f"裁剪 {s_txt or '00:00'}-{e_txt or '结尾'}")
+        arrow = "▴" if self.adv_panel.isVisible() else "▾"
+        if tags:
+            self.toggle_adv_btn.setText(f"进阶选项 · {' · '.join(tags)} {arrow}")
+        else:
+            self.toggle_adv_btn.setText(f"进阶选项（字幕 · 封面 · 裁剪）{arrow}")
 
     def set_container(self, container: str) -> None:
         for idx in range(self.container_combo.count()):
@@ -387,6 +507,11 @@ class VideoPage(QWidget):
         self._current_video = None
         self._latest_task_id = None
         self.url_input.clear()
+        self.clip_start_input.clear()
+        self.clip_end_input.clear()
+        self.subtitle_mode_combo.setCurrentIndex(0)
+        self.save_thumb_cb.setChecked(False)
+        self.open_playlist_btn.setVisible(False)
         self.cancel_btn.setEnabled(False)
         self.stage_stack.setCurrentIndex(0)
 
@@ -429,10 +554,18 @@ class VideoPage(QWidget):
 
     def _on_parse_success(self, info: VideoInfo) -> None:
         self._current_video = info
-        self.stage_stack.setCurrentIndex(1)
         self._set_parsing_busy(False)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+
+        # Pure playlist / channel / collection URLs open the multi-select picker immediately.
+        if info.playlist_info is not None and not info.formats:
+            self.stage_stack.setCurrentIndex(0)
+            self.append_log(f"解析到合集/播放列表：{info.playlist_info.title}（共 {len(info.playlist_info.entries)} 集）")
+            self._open_playlist_picker(info.playlist_info)
+            return
+
+        self.stage_stack.setCurrentIndex(1)
         self.status_label.setText("解析完成，可直接点击「加入下载」")
 
         self.video_title_label.setText(info.title)
@@ -441,12 +574,23 @@ class VideoPage(QWidget):
         self.duration_pill.setText(f"时长：{info.human_duration}")
         self.formats_pill.setText(f"可选流：{len(info.formats)}")
 
+        if info.playlist_info is not None:
+            self.open_playlist_btn.setText(f"展开合集选集 ({len(info.playlist_info.entries)} 集)...")
+            self.open_playlist_btn.setVisible(True)
+        elif info.has_playlist:
+            self.open_playlist_btn.setText("展开所属播放列表...")
+            self.open_playlist_btn.setVisible(True)
+        else:
+            self.open_playlist_btn.setVisible(False)
+
         self.quality_combo.clear()
         self.quality_combo.addItem("自动选择最佳画质（推荐）", userData=None)
         for fmt in info.formats:
             self.quality_combo.addItem(fmt.display_label(), userData=fmt)
 
-        self.append_log(f"解析成功：{info.title}（{len(info.formats)} 个可选流，引擎：{info.extractor}）")
+        self._reset_subtitle_lang_options(info.subtitles)
+        sub_note = f"，{len(info.subtitles)} 条字幕轨" if info.subtitles else ""
+        self.append_log(f"解析成功：{info.title}（{len(info.formats)} 个可选流{sub_note}，引擎：{info.extractor}）")
 
         self.thumbnail_label.setPixmap(QPixmap())
         self.thumbnail_label.setText("加载封面...")
@@ -471,7 +615,91 @@ class VideoPage(QWidget):
         if self._current_video is None:
             self.stage_stack.setCurrentIndex(0)
         self.append_log(f"解析失败：{error_msg}")
+
+        url = self.url_input.text().strip()
+        if url and needs_browser_auth_assist(error_msg):
+            dlg = AuthAssistDialog(url, error_msg, self)
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.use_chrome_retry:
+                self._settings.enable_chrome_cookies()
+                self.append_log("已切换为复用 Chrome Cookies，正在重新解析...")
+                self.parse_current_url()
+            return
+
         QMessageBox.critical(self, "解析失败", f"无法解析该链接：\n{format_user_error(error_msg)}")
+
+    def _on_open_playlist_clicked(self) -> None:
+        if self._current_video and self._current_video.playlist_info is not None:
+            self._open_playlist_picker(self._current_video.playlist_info)
+            return
+        url = self.url_input.text().strip()
+        if not url:
+            return
+        auth = self._settings.current_auth_config()
+        if not self._settings.validate_auth_before_run(auth):
+            return
+        self._set_parsing_busy(True)
+        self.progress_bar.setRange(0, 0)
+        self.status_label.setText("正在展开所属播放列表...")
+        self._playlist_worker = PlaylistParseWorker(url, auth=auth, network=self._settings.current_network_config())
+        self._track_worker(self._playlist_worker)
+        self._playlist_worker.status_changed.connect(self._on_parse_status)
+        self._playlist_worker.parsed.connect(self._on_playlist_expanded)
+        self._playlist_worker.failed.connect(self._on_playlist_failed)
+        self._playlist_worker.start()
+
+    def _on_playlist_expanded(self, playlist: PlaylistInfo) -> None:
+        self._set_parsing_busy(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_label.setText(f"已展开播放列表（共 {len(playlist.entries)} 集）")
+        if self._current_video is not None:
+            self._current_video.playlist_info = playlist
+        self._open_playlist_picker(playlist)
+
+    def _on_playlist_failed(self, error_msg: str) -> None:
+        self._set_parsing_busy(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("播放列表展开失败")
+        QMessageBox.warning(self, "无法展开播放列表", format_user_error(error_msg))
+
+    def _open_playlist_picker(self, playlist: PlaylistInfo) -> None:
+        dlg = PlaylistPickerDialog(playlist, default_container=self.current_container(), parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        entries = dlg.selected_entries()
+        if not entries:
+            return
+        auth = self._settings.current_auth_config()
+        if not self._settings.validate_auth_before_run(auth):
+            return
+        self.settings_persist_requested.emit()
+
+        container = dlg.selected_container()
+        sub_mode = dlg.selected_subtitle_mode()
+        sub_langs = list(self.subtitle_lang_combo.currentData() or ["zh-Hans", "zh-CN", "zh-Hant", "zh", "en"])
+        output_dir = self._settings.current_output_dir()
+        network = self._settings.current_network_config()
+        media_type = "audio" if container in {"mp3", "m4a"} else "video"
+        save_thumb = self.save_thumb_cb.isChecked()
+
+        batch_items: list[tuple[str, str, str, DownloadRequest]] = []
+        for entry in entries:
+            req = DownloadRequest(
+                url=entry.url,
+                output_dir=output_dir,
+                format_selector=build_format_selector(None, container),
+                merge_output_format=container,
+                auth=auth,
+                network=network,
+                subtitle_mode=sub_mode,
+                subtitle_langs=sub_langs,
+                download_thumbnail=save_thumb,
+            )
+            batch_items.append((f"P{entry.index:02d} · {entry.title}", entry.url, media_type, req))
+
+        self._manager.enqueue_batch(batch_items)
+        self.open_downloads_requested.emit()
 
     def _on_thumbnail_loaded(self, raw_bytes: bytes) -> None:
         pixmap = QPixmap()
@@ -515,6 +743,26 @@ class VideoPage(QWidget):
             direct_url = self._current_video.formats[0].direct_url
             referer = self._current_video.formats[0].referer
 
+        max_dur = self._current_video.duration if (self._current_video and self._current_video.url == url) else None
+        try:
+            clip_start, clip_end = validate_clip_range(
+                self.clip_start_input.text(),
+                self.clip_end_input.text(),
+                max_duration=max_dur,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "裁剪时间格式有误", str(exc))
+            return
+
+        sub_mode = str(self.subtitle_mode_combo.currentData() or "none")
+        sub_langs = list(self.subtitle_lang_combo.currentData() or ["zh-Hans", "zh-CN", "zh-Hant", "zh", "en"])
+        save_thumb = self.save_thumb_cb.isChecked()
+        thumb_url = (
+            self._current_video.thumbnail_url
+            if (self._current_video and self._current_video.url == url)
+            else None
+        )
+
         request = DownloadRequest(
             url=url,
             output_dir=self._settings.current_output_dir(),
@@ -524,6 +772,12 @@ class VideoPage(QWidget):
             network=self._settings.current_network_config(),
             direct_url=direct_url,
             referer=referer,
+            subtitle_mode=sub_mode,
+            subtitle_langs=sub_langs,
+            download_thumbnail=save_thumb,
+            thumbnail_url=thumb_url,
+            clip_start=clip_start,
+            clip_end=clip_end,
         )
         title = self._current_video.title if (self._current_video and self._current_video.url == url) else url[:60]
         media_type = "audio" if container in {"mp3", "m4a"} else "video"

@@ -8,7 +8,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal
 
-from video_downloader.downloader import DownloadCancelledError, download_video, parse_video, strip_ansi
+from video_downloader.downloader import (
+    DownloadCancelledError,
+    download_video,
+    parse_playlist,
+    parse_video,
+    strip_ansi,
+)
 from video_downloader.image_sniffer import download_images_batch, fetch_image_bytes, sniff_webpage_images
 from video_downloader.models import (
     AuthConfig,
@@ -18,6 +24,7 @@ from video_downloader.models import (
     ImageItem,
     ImageScanResult,
     NetworkConfig,
+    PlaylistInfo,
     VideoInfo,
 )
 
@@ -49,6 +56,40 @@ class ParseWorker(QThread):
                 on_status=self.status_changed.emit,
             )
             self.parsed.emit(info)
+        except Exception as exc:
+            self.failed.emit(strip_ansi(str(exc)))
+
+
+class PlaylistParseWorker(QThread):
+    """Fast flat-extracts a playlist, multi-P collection, or channel in a background thread."""
+
+    status_changed = Signal(str)
+    parsed = Signal(object)  # PlaylistInfo
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        url: str,
+        auth: AuthConfig | None = None,
+        network: NetworkConfig | None = None,
+        max_items: int = 100,
+    ) -> None:
+        super().__init__()
+        self._url = url
+        self._auth = auth
+        self._network = network
+        self._max_items = max_items
+
+    def run(self) -> None:
+        try:
+            pl: PlaylistInfo = parse_playlist(
+                self._url,
+                auth=self._auth,
+                network=self._network,
+                max_items=self._max_items,
+                on_status=self.status_changed.emit,
+            )
+            self.parsed.emit(pl)
         except Exception as exc:
             self.failed.emit(strip_ansi(str(exc)))
 

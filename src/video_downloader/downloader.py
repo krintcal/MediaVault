@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request
 
 from video_downloader.models import (
@@ -19,6 +19,9 @@ from video_downloader.models import (
     DownloadProgress,
     DownloadRequest,
     NetworkConfig,
+    PlaylistEntry,
+    PlaylistInfo,
+    SubtitleTrack,
     VideoFormat,
     VideoInfo,
 )
@@ -60,6 +63,212 @@ _NON_RETRYABLE_ERROR_MARKERS = (
     "sign in to confirm",
     "not found",
 )
+
+
+_AUTH_ASSIST_MARKERS = (
+    "sign in to confirm",
+    "login required",
+    "cookies",
+    "人机验证",
+    "访问限制",
+    "just a moment",
+    "verify you are human",
+    "cloudflare",
+    "http error 403",
+    "403 forbidden",
+)
+_COMMON_AUTO_SUB_LANGS = ("zh-Hans", "zh-Hant", "zh-CN", "zh-TW", "zh", "en", "en-US", "ja", "ko")
+_SUB_LANG_PRIORITY = {"zh-hans": 0, "zh-cn": 1, "zh": 2, "zh-hant": 3, "zh-tw": 4, "en": 5, "en-us": 6, "ja": 7, "ko": 8}
+
+
+def needs_browser_auth_assist(error_msg: str) -> bool:
+    """Return True when an error suggests user login or human verification in a real browser."""
+    lower = (error_msg or "").lower()
+    return any(marker in lower for marker in _AUTH_ASSIST_MARKERS)
+
+
+def is_pure_playlist_url(url: str) -> bool:
+    """Return True for dedicated playlist, collection, or channel/uploader listing URLs."""
+    parsed = urlparse(url.strip())
+    host = parsed.netloc.lower()
+    path = parsed.path.lower().rstrip("/")
+    if "youtube.com" in host or "youtu.be" in host:
+        if path == "/playlist":
+            return True
+        if path.startswith(("/@", "/channel/", "/c/", "/user/")):
+            return True
+    if "space.bilibili.com" in host:
+        return True
+    if "bilibili.com" in host and ("/medialist/" in path or "/list/" in path):
+        return True
+    return False
+
+
+def is_probable_playlist_url(url: str) -> bool:
+    """Return True if URL is a dedicated playlist/channel or carries a playlist query param."""
+    if is_pure_playlist_url(url):
+        return True
+    qs = parse_qs(urlparse(url.strip()).query)
+    return bool(qs.get("list") or qs.get("sid") or qs.get("season_id"))
+
+
+def build_subtitle_tracks(info: dict[str, Any]) -> list[SubtitleTrack]:
+    """Extract deduplicated manual subtitles + common auto captions ordered by language priority."""
+    tracks: list[SubtitleTrack] = []
+    seen: set[str] = set()
+
+    def _add_map(raw_map: Any, is_auto: bool) -> None:
+        if not isinstance(raw_map, dict):
+            return
+        for lang, entries in raw_map.items():
+            lang_str = str(lang or "").strip()
+            if not lang_str or lang_str == "live_chat" or lang_str in seen:
+                continue
+            if is_auto and lang_str not in _COMMON_AUTO_SUB_LANGS:
+                continue
+            name = lang_str
+            if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+                name = str(entries[0].get("name") or lang_str)
+            seen.add(lang_str)
+            tracks.append(SubtitleTrack(lang=lang_str, name=name, is_auto=is_auto))
+
+    _add_map(info.get("subtitles"), is_auto=False)
+    _add_map(info.get("automatic_captions"), is_auto=True)
+    tracks.sort(key=lambda t: (1 if t.is_auto else 0, _SUB_LANG_PRIORITY.get(t.lang.lower(), 50), t.lang.lower()))
+    return tracks
+
+
+def _normalize_playlist_entry_url(entry: dict[str, Any], parent_url: str, extractor: str) -> str:
+    raw_url = str(entry.get("webpage_url") or entry.get("url") or "").strip()
+    if raw_url.startswith(("http://", "https://")):
+        return raw_url
+    entry_id = str(entry.get("id") or raw_url).strip()
+    if not entry_id:
+        return parent_url
+    ext_lower = extractor.lower()
+    if "youtube" in ext_lower or "youtube.com" in parent_url.lower():
+        return f"https://www.youtube.com/watch?v={entry_id}"
+    if "bilibili" in ext_lower or "bilibili.com" in parent_url.lower():
+        if entry_id.upper().startswith("BV"):
+            return f"https://www.bilibili.com/video/{entry_id}"
+        return f"https://www.bilibili.com/video/av{entry_id}"
+    return parent_url
+
+
+def _build_playlist_info_from_dict(info: dict[str, Any], source_url: str) -> PlaylistInfo:
+    extractor = str(info.get("extractor_key") or info.get("extractor") or "Playlist")
+    uploader = str(info.get("uploader") or info.get("channel") or "未知来源")
+    title = str(info.get("title") or "未命名合集")
+    raw_entries = info.get("entries") or []
+    entries: list[PlaylistEntry] = []
+    for idx, item in enumerate(raw_entries, start=1):
+        if not isinstance(item, dict):
+            continue
+        item_url = _normalize_playlist_entry_url(item, source_url, extractor)
+        item_title = str(item.get("title") or f"第 {idx} 集").strip()
+        dur_raw = item.get("duration")
+        dur = int(dur_raw) if isinstance(dur_raw, (int, float)) and dur_raw >= 0 else None
+        item_uploader = str(item.get("uploader") or item.get("channel") or uploader)
+        entries.append(
+            PlaylistEntry(
+                index=idx,
+                title=item_title,
+                url=item_url,
+                duration=dur,
+                uploader=item_uploader,
+            )
+        )
+    return PlaylistInfo(url=source_url, title=title, uploader=uploader, extractor=extractor, entries=entries)
+
+
+def parse_playlist(
+    url: str,
+    auth: AuthConfig | None = None,
+    network: NetworkConfig | None = None,
+    max_items: int = 100,
+    on_status: Callable[[str], None] | None = None,
+) -> PlaylistInfo:
+    """Fast flat-extraction of a playlist, multi-P video, or channel listing (capped at max_items)."""
+    cleaned_url = validate_url(url)
+    if on_status:
+        on_status(f"正在解析合集/播放列表（最多前 {max_items} 条）...")
+
+    def _run_flat(use_impersonate: bool) -> dict[str, Any]:
+        ydl_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": False,
+            "extract_flat": "in_playlist",
+            "playlistend": max_items,
+            "skip_download": True,
+            "color": "never",
+        }
+        apply_auth_options(ydl_opts, auth)
+        apply_network_options(ydl_opts, network, use_impersonate=use_impersonate)
+        import yt_dlp
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(cleaned_url, download=False)
+        if not isinstance(info, dict):
+            raise RuntimeError("未能解析到有效的播放列表信息。")
+        return info
+
+    try:
+        info = _run_flat(use_impersonate=False)
+    except Exception as first_exc:
+        if has_curl_cffi() and should_retry_with_impersonate(str(first_exc)):
+            if on_status:
+                on_status("检测到 TLS/连接异常，正在切换兼容传输层重试...")
+            info = _run_flat(use_impersonate=True)
+        else:
+            raise
+
+    if info.get("_type") != "playlist" or not info.get("entries"):
+        raise RuntimeError("该链接未包含可展开的多集播放列表或合集。")
+    return _build_playlist_info_from_dict(info, cleaned_url)
+
+
+def apply_download_extras(ydl_opts: dict[str, Any], request: DownloadRequest) -> None:
+    """Apply optional subtitles, thumbnail saving, and clip range options onto yt-dlp opts."""
+    container = request.merge_output_format.lower().strip()
+    is_audio_only = container in {"mp3", "m4a"}
+    postprocessors: list[dict[str, Any]] = list(ydl_opts.get("postprocessors") or [])
+
+    sub_mode = (request.subtitle_mode or "none").lower().strip()
+    if sub_mode != "none":
+        ydl_opts["writesubtitles"] = True
+        ydl_opts["writeautomaticsub"] = True
+        ydl_opts["subtitleslangs"] = list(request.subtitle_langs) if request.subtitle_langs else [
+            "zh-Hans",
+            "zh-CN",
+            "zh-Hant",
+            "zh",
+            "en",
+        ]
+        if sub_mode == "external_srt":
+            ydl_opts["subtitlesformat"] = "srt/vtt/best"
+            postprocessors.append({"key": "FFmpegSubtitlesConvertor", "format": "srt"})
+        elif sub_mode == "external_vtt":
+            ydl_opts["subtitlesformat"] = "vtt/srt/best"
+            postprocessors.append({"key": "FFmpegSubtitlesConvertor", "format": "vtt"})
+        elif sub_mode == "embed" and not is_audio_only:
+            ydl_opts["subtitlesformat"] = "srt/vtt/best"
+            postprocessors.append({"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False})
+
+    if request.download_thumbnail:
+        ydl_opts["writethumbnail"] = True
+        postprocessors.append({"key": "FFmpegThumbnailsConvertor", "format": "jpg"})
+
+    if postprocessors:
+        ydl_opts["postprocessors"] = postprocessors
+
+    if request.clip_start is not None or request.clip_end is not None:
+        start_val = float(request.clip_start) if request.clip_start is not None else 0.0
+        end_val = float(request.clip_end) if request.clip_end is not None else float("inf")
+        from yt_dlp.utils import download_range_func
+
+        ydl_opts["download_ranges"] = download_range_func(None, [(start_val, end_val)])
+        ydl_opts["force_keyframes_at_cuts"] = True
 
 
 def is_retryable_download_error(error_msg: str) -> bool:
@@ -310,8 +519,24 @@ def parse_video(
     network: NetworkConfig | None = None,
     on_status: Callable[[str], None] | None = None,
 ) -> VideoInfo:
-    """Fetch video metadata and available formats without downloading media."""
+    """Fetch video metadata, formats, subtitles, and optional playlist info without downloading media."""
     cleaned_url = validate_url(url)
+
+    # Pure playlist / channel / collection URLs go straight to fast flat extraction.
+    if is_pure_playlist_url(cleaned_url):
+        pl = parse_playlist(cleaned_url, auth=auth, network=network, on_status=on_status)
+        return VideoInfo(
+            url=cleaned_url,
+            title=pl.title,
+            uploader=pl.uploader,
+            duration=None,
+            thumbnail_url=None,
+            extractor=pl.extractor,
+            formats=[],
+            has_playlist=True,
+            playlist_info=pl,
+        )
+
     try:
         info = _extract_info_once(cleaned_url, auth, network, use_impersonate=False)
     except Exception as first_exc:
@@ -339,11 +564,14 @@ def parse_video(
         else:
             raise
 
-    # If a page returns a single-item playlist wrapper, unwrap the first entry.
+    playlist_info: PlaylistInfo | None = None
+    # Unwrap playlist/multi-P wrappers while preserving multi-entry selection metadata.
     if info.get("_type") == "playlist" and info.get("entries"):
-        first_entry = next((entry for entry in info["entries"] if isinstance(entry, dict)), None)
-        if first_entry is not None:
-            info = first_entry
+        entries_list = [e for e in info["entries"] if isinstance(e, dict)]
+        if len(entries_list) > 1:
+            playlist_info = _build_playlist_info_from_dict(info, cleaned_url)
+        if entries_list:
+            info = entries_list[0]
 
     raw_formats = info.get("formats") or []
     if not raw_formats and info.get("url"):
@@ -361,6 +589,7 @@ def parse_video(
             }
         ]
     formats = build_format_options(raw_formats)
+    subtitles = build_subtitle_tracks(info)
 
     duration_raw = info.get("duration")
     duration = int(duration_raw) if isinstance(duration_raw, (int, float)) and duration_raw >= 0 else None
@@ -373,6 +602,9 @@ def parse_video(
         thumbnail_url=info.get("thumbnail"),
         extractor=str(info.get("extractor_key") or info.get("extractor") or "Web"),
         formats=formats,
+        subtitles=subtitles,
+        has_playlist=bool(playlist_info) or is_probable_playlist_url(cleaned_url),
+        playlist_info=playlist_info,
     )
 
 
@@ -488,6 +720,7 @@ def _download_once(
     ffmpeg_path = resolve_ffmpeg_path()
     if ffmpeg_path:
         ydl_opts["ffmpeg_location"] = ffmpeg_path
+    apply_download_extras(ydl_opts, request)
     apply_auth_options(ydl_opts, request.auth)
     apply_network_options(ydl_opts, request.network, use_impersonate=use_impersonate)
 
@@ -705,48 +938,75 @@ def _postprocess_direct_stream(
     output_dir: Path,
     on_progress: Callable[[DownloadProgress], None] | None,
 ) -> Path:
-    """Convert or remux a directly downloaded stream when the user requested MP3/M4A or another container."""
+    """Convert, remux, clip, and optionally save cover thumbnail for a directly downloaded stream."""
     target_fmt = request.merge_output_format.lower().strip()
-    if not target_fmt or target_fmt == "auto":
-        return source_path
-
     current_ext = source_path.suffix.lstrip(".").lower()
-    if current_ext == target_fmt:
-        return source_path
+    has_clip = request.clip_start is not None or request.clip_end is not None
+    needs_convert = bool(target_fmt and target_fmt != "auto" and current_ext != target_fmt)
 
-    ffmpeg_path = resolve_ffmpeg_path()
-    if not ffmpeg_path:
-        if target_fmt in {"mp3", "m4a"}:
-            raise RuntimeError("未检测到 ffmpeg，无法将直链视频转换为音频格式。")
-        return source_path
+    final_path = source_path
+    if needs_convert or has_clip:
+        ffmpeg_path = resolve_ffmpeg_path()
+        if not ffmpeg_path:
+            if target_fmt in {"mp3", "m4a"} or has_clip:
+                raise RuntimeError("未检测到 ffmpeg，无法执行音频提取或时间段裁剪。")
+        else:
+            out_ext = target_fmt if (target_fmt and target_fmt != "auto") else (current_ext or "mp4")
+            stem_suffix = "_clip" if has_clip and not needs_convert else ""
+            target_path = make_unique_filepath(output_dir, f"{source_path.stem}{stem_suffix}.{out_ext}")
+            if on_progress:
+                action = "裁剪并转换" if (has_clip and needs_convert) else ("裁剪片段" if has_clip else f"转换为 {out_ext.upper()}")
+                on_progress(
+                    DownloadProgress(
+                        status="postprocessing",
+                        percent=100.0,
+                        filename=str(target_path),
+                        message=f"正在使用 ffmpeg {action}...",
+                    )
+                )
 
-    target_path = make_unique_filepath(output_dir, f"{source_path.stem}.{target_fmt}")
-    if on_progress:
-        on_progress(
-            DownloadProgress(
-                status="postprocessing",
-                percent=100.0,
-                filename=str(target_path),
-                message=f"正在使用 ffmpeg 转换为 {target_fmt.upper()}...",
+            cmd = [ffmpeg_path, "-y"]
+            if request.clip_start is not None:
+                cmd.extend(["-ss", f"{request.clip_start:.3f}"])
+            if request.clip_end is not None:
+                cmd.extend(["-to", f"{request.clip_end:.3f}"])
+            cmd.extend(["-i", str(source_path)])
+
+            if out_ext == "mp3":
+                cmd.extend(["-vn", "-c:a", "libmp3lame", "-b:a", "320k", str(target_path)])
+            elif out_ext == "m4a":
+                cmd.extend(["-vn", "-c:a", "aac", "-b:a", "192k", str(target_path)])
+            elif has_clip:
+                cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", str(target_path)])
+            else:
+                cmd.extend(["-c", "copy", str(target_path)])
+
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if proc.returncode != 0 or not target_path.exists():
+                target_path.unlink(missing_ok=True)
+                if out_ext in {"mp3", "m4a"} or has_clip:
+                    raise RuntimeError(f"ffmpeg 后处理失败：{(proc.stderr or '').strip()[:200]}")
+            else:
+                source_path.unlink(missing_ok=True)
+                final_path = target_path
+
+    if request.download_thumbnail and request.thumbnail_url:
+        try:
+            from video_downloader.image_sniffer import fetch_image_bytes
+
+            data, _ = fetch_image_bytes(
+                request.thumbnail_url,
+                referer=request.referer or request.url,
+                proxy=request.network.proxy.strip(),
+                timeout=10,
             )
-        )
+            if data:
+                cover_path = final_path.with_suffix(".jpg")
+                cover_path.write_bytes(data)
+        except Exception:
+            pass
 
-    if target_fmt == "mp3":
-        cmd = [ffmpeg_path, "-y", "-i", str(source_path), "-vn", "-c:a", "libmp3lame", "-b:a", "320k", str(target_path)]
-    elif target_fmt == "m4a":
-        cmd = [ffmpeg_path, "-y", "-i", str(source_path), "-vn", "-c:a", "aac", "-b:a", "192k", str(target_path)]
-    else:
-        cmd = [ffmpeg_path, "-y", "-i", str(source_path), "-c", "copy", str(target_path)]
-
-    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    if proc.returncode != 0 or not target_path.exists():
-        target_path.unlink(missing_ok=True)
-        if target_fmt in {"mp3", "m4a"}:
-            raise RuntimeError(f"ffmpeg 音频提取失败：{(proc.stderr or '').strip()[:200]}")
-        return source_path
-
-    source_path.unlink(missing_ok=True)
-    return target_path
+    return final_path
 
 
 def _download_with_sniff_fallback(
@@ -787,6 +1047,12 @@ def _download_with_sniff_fallback(
         network=request.network,
         direct_url=best_fmt.direct_url,
         referer=best_fmt.referer or cleaned_url,
+        subtitle_mode=request.subtitle_mode,
+        subtitle_langs=list(request.subtitle_langs),
+        download_thumbnail=request.download_thumbnail,
+        thumbnail_url=request.thumbnail_url,
+        clip_start=request.clip_start,
+        clip_end=request.clip_end,
     )
     try:
         return _download_once(

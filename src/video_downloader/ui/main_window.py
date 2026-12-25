@@ -9,6 +9,7 @@ from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -22,8 +23,10 @@ from PySide6.QtWidgets import (
 
 from video_downloader import __version__
 from video_downloader.download_manager import DownloadManager
+from video_downloader.downloader import needs_browser_auth_assist
+from video_downloader.models import AuthConfig
 from video_downloader.settings import AppSettings, load_settings, save_settings
-from video_downloader.ui.dialogs import format_user_error, reveal_in_finder
+from video_downloader.ui.dialogs import AuthAssistDialog, format_user_error, reveal_in_finder
 from video_downloader.ui.downloads_page import DownloadsPage
 from video_downloader.ui.icons import render_svg_icon
 from video_downloader.ui.image_page import ImagePage
@@ -282,7 +285,17 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.information(self, "下载完成", "下载完成。")
 
-    def _on_single_failed(self, _task_id: str, error_msg: str) -> None:
+    def _on_single_failed(self, task_id: str, error_msg: str) -> None:
+        task = self.download_manager.get_task(task_id)
+        if task is not None and needs_browser_auth_assist(error_msg):
+            dlg = AuthAssistDialog(task.url, error_msg, self)
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.use_chrome_retry:
+                self.settings_page.enable_chrome_cookies()
+                if task.request is not None:
+                    task.request.auth = AuthConfig(mode="browser", browser="chrome")
+                self.video_page.append_log("已切换为复用 Chrome Cookies，正在重试下载任务...")
+                self.download_manager.retry_task(task_id)
+            return
         QMessageBox.critical(self, "下载失败", f"下载过程中发生错误：\n{format_user_error(error_msg)}")
 
     def _on_batch_completed(self, done_cnt: int, failed_tasks: list) -> None:

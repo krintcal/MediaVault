@@ -307,6 +307,15 @@ class SettingsPage(QScrollArea):
             return AuthConfig(mode="file", cookie_file=Path(raw_path) if raw_path else None)
         return AuthConfig(mode="none")
 
+    def enable_chrome_cookies(self) -> None:
+        """Switch authentication mode to Chrome browser cookies and persist settings."""
+        for idx in range(self.auth_combo.count()):
+            if self.auth_combo.itemData(idx) == ("browser", "chrome"):
+                self.auth_combo.setCurrentIndex(idx)
+                break
+        self._update_cookie_row_visibility()
+        self.settings_saved.emit()
+
     def current_network_config(self) -> NetworkConfig:
         return NetworkConfig(
             proxy=self.current_proxy(),

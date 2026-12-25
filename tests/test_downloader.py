@@ -396,13 +396,24 @@ def test_settings_v1_fields_roundtrip_and_clamp(tmp_path: Path) -> None:
     assert AppSettings(max_concurrent_downloads=99).max_concurrent_downloads == 2
 
 
+_QAPP = None
+
+
+def _get_qapp():
+    global _QAPP
+    from PySide6.QtWidgets import QApplication
+
+    if _QAPP is None:
+        _QAPP = QApplication.instance() or QApplication([])
+    return _QAPP
+
+
 def test_download_manager_concurrency_retry_and_batch_cancel(tmp_path: Path, monkeypatch) -> None:
     from PySide6.QtCore import QObject, Signal
-    from PySide6.QtWidgets import QApplication
     from video_downloader.download_manager import DownloadManager
     from video_downloader.models import DownloadRequest
 
-    app = QApplication.instance() or QApplication([])
+    app = _get_qapp()
     assert app is not None
     monkeypatch.setattr("video_downloader.download_manager.append_history", lambda _entry: None)
 
@@ -466,3 +477,154 @@ def test_download_manager_concurrency_retry_and_batch_cancel(tmp_path: Path, mon
     assert t4.status == "failed"
     assert t4.retry_count == 0
     assert len(single_failed_calls) == 1
+
+
+def test_timestamp_parsing_and_clip_range_validation() -> None:
+    from video_downloader.models import parse_timestamp_seconds, validate_clip_range
+
+    assert parse_timestamp_seconds("") is None
+    assert parse_timestamp_seconds("45") == 45.0
+    assert parse_timestamp_seconds("01:20") == 80.0
+    assert parse_timestamp_seconds("1：02：30.5") == 3750.5
+    assert validate_clip_range("00:10", "01:00", max_duration=120) == (10.0, 60.0)
+    assert validate_clip_range("", "00:30", max_duration=120) == (None, 30.0)
+
+    with pytest.raises(ValueError):
+        validate_clip_range("02:00", "01:00")
+    with pytest.raises(ValueError):
+        validate_clip_range("03:00", "", max_duration=120)
+
+
+def test_playlist_detection_subtitles_and_auth_assist() -> None:
+    from video_downloader.downloader import (
+        build_subtitle_tracks,
+        is_probable_playlist_url,
+        is_pure_playlist_url,
+        needs_browser_auth_assist,
+    )
+
+    assert is_pure_playlist_url("https://www.youtube.com/playlist?list=PL123") is True
+    assert is_pure_playlist_url("https://space.bilibili.com/12345/video") is True
+    assert is_pure_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123") is False
+    assert is_probable_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123") is True
+    assert is_probable_playlist_url("https://www.bilibili.com/video/BV1xx411c7mD") is False
+
+    assert needs_browser_auth_assist("ERROR: Sign in to confirm you're not a bot") is True
+    assert needs_browser_auth_assist("目标网页返回了人机验证页（HTTP 403）") is True
+    assert needs_browser_auth_assist("HTTP Error 404: Not Found") is False
+
+    tracks = build_subtitle_tracks(
+        {
+            "subtitles": {"en": [{"name": "English"}], "zh-Hans": [{"name": "中文（简体）"}], "live_chat": [{}]},
+            "automatic_captions": {"ja": [{"name": "Japanese"}], "xx-rare": [{"name": "Rare"}]},
+        }
+    )
+    langs = [t.lang for t in tracks]
+    assert langs == ["zh-Hans", "en", "ja"]
+    assert tracks[0].is_auto is False and tracks[2].is_auto is True
+
+
+def test_apply_download_extras_subtitles_thumbnail_and_clip(tmp_path: Path) -> None:
+    from video_downloader.downloader import apply_download_extras
+    from video_downloader.models import DownloadRequest
+
+    opts: dict = {}
+    req = DownloadRequest(
+        url="https://www.youtube.com/watch?v=abc",
+        output_dir=tmp_path,
+        format_selector="best",
+        merge_output_format="mp4",
+        subtitle_mode="external_srt",
+        subtitle_langs=["zh-Hans", "en"],
+        download_thumbnail=True,
+        clip_start=15.0,
+        clip_end=45.0,
+    )
+    apply_download_extras(opts, req)
+    assert opts["writesubtitles"] is True
+    assert opts["subtitleslangs"] == ["zh-Hans", "en"]
+    assert opts["writethumbnail"] is True
+    assert opts["force_keyframes_at_cuts"] is True
+    assert callable(opts["download_ranges"])
+    pp_keys = [p["key"] for p in opts["postprocessors"]]
+    assert "FFmpegSubtitlesConvertor" in pp_keys
+    assert "FFmpegThumbnailsConvertor" in pp_keys
+
+
+def test_postprocess_direct_stream_clips_with_ffmpeg(tmp_path: Path, monkeypatch) -> None:
+    from video_downloader.downloader import _postprocess_direct_stream
+    from video_downloader.models import DownloadRequest
+
+    src = tmp_path / "demo.mp4"
+    src.write_bytes(b"fake-mp4")
+    captured: list[str] = []
+
+    class _FakeProc:
+        returncode = 0
+        stderr = ""
+
+    def _fake_run(cmd, **_kwargs):
+        captured.extend(cmd)
+        Path(cmd[-1]).write_bytes(b"clipped-mp4")
+        return _FakeProc()
+
+    monkeypatch.setattr("video_downloader.downloader.resolve_ffmpeg_path", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("video_downloader.downloader.subprocess.run", _fake_run)
+
+    req = DownloadRequest(
+        url="https://example.com/demo.mp4",
+        output_dir=tmp_path,
+        format_selector="best",
+        merge_output_format="mp4",
+        clip_start=12.0,
+        clip_end=34.5,
+    )
+    out = _postprocess_direct_stream(src, req, tmp_path, on_progress=None)
+    assert out.exists() and "_clip" in out.stem
+    assert "-ss" in captured and "12.000" in captured
+    assert "-to" in captured and "34.500" in captured
+
+
+def test_v1_1_dialogs_and_advanced_drawer_smoke() -> None:
+    from video_downloader.models import PlaylistEntry, PlaylistInfo
+    from video_downloader.ui.dialogs import AuthAssistDialog, PlaylistPickerDialog
+    from video_downloader.ui.main_window import MainWindow
+
+    app = _get_qapp()
+    assert app is not None
+
+    pl = PlaylistInfo(
+        url="https://www.youtube.com/playlist?list=PL1",
+        title="Demo Course",
+        uploader="Author",
+        extractor="YoutubeTab",
+        entries=[
+            PlaylistEntry(index=1, title="Intro Python", url="https://youtu.be/1", duration=120),
+            PlaylistEntry(index=2, title="Advanced Qt", url="https://youtu.be/2", duration=340),
+        ],
+    )
+    picker = PlaylistPickerDialog(pl)
+    assert len(picker.selected_entries()) == 2
+    picker.search_input.setText("Qt")
+    assert picker.entry_list.item(0).isHidden() is True
+    assert picker.entry_list.item(1).isHidden() is False
+    picker._set_visible_checked(False)
+    assert len(picker.selected_entries()) == 1
+
+    auth_dlg = AuthAssistDialog("https://example.com/v", "Sign in to confirm")
+    assert auth_dlg.use_chrome_retry is False
+    auth_dlg._on_retry_with_chrome()
+    assert auth_dlg.use_chrome_retry is True
+
+    w = MainWindow()
+    w.video_page.subtitle_mode_combo.setCurrentIndex(1)  # external_srt
+    w.video_page.save_thumb_cb.setChecked(True)
+    w.video_page.clip_start_input.setText("00:10")
+    assert "外挂SRT" in w.video_page.toggle_adv_btn.text()
+    assert "封面" in w.video_page.toggle_adv_btn.text()
+    assert "00:10" in w.video_page.toggle_adv_btn.text()
+    w.close()
+    picker.deleteLater()
+    auth_dlg.deleteLater()
+    w.deleteLater()
+    app.processEvents()

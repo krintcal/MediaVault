@@ -32,6 +32,50 @@ def format_duration(seconds: int | float | None) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
+def parse_timestamp_seconds(text: str) -> float | None:
+    """Parse SS, MM:SS, or HH:MM:SS (with optional decimal seconds) into seconds."""
+    raw = text.strip().replace("：", ":")
+    if not raw:
+        return None
+    parts = raw.split(":")
+    if len(parts) > 3:
+        raise ValueError(f"时间格式无效：「{text}」（请使用如 01:20 或 1:02:30）")
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError as exc:
+        raise ValueError(f"时间格式无效：「{text}」（请使用数字和冒号，如 01:20）") from exc
+    if any(n < 0 for n in nums):
+        raise ValueError("时间不能为负数。")
+    if len(nums) == 1:
+        return nums[0]
+    if len(nums) == 2:
+        if nums[1] >= 60:
+            raise ValueError(f"秒数应小于 60：「{text}」")
+        return nums[0] * 60.0 + nums[1]
+    if nums[1] >= 60 or nums[2] >= 60:
+        raise ValueError(f"分钟和秒数应小于 60：「{text}」")
+    return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+
+
+def validate_clip_range(
+    start_text: str,
+    end_text: str,
+    max_duration: int | None = None,
+) -> tuple[float | None, float | None]:
+    """Validate optional clip start/end timestamps and return (start_sec, end_sec)."""
+    start_sec = parse_timestamp_seconds(start_text)
+    end_sec = parse_timestamp_seconds(end_text)
+    if start_sec is None and end_sec is None:
+        return None, None
+    effective_start = start_sec if start_sec is not None else 0.0
+    if end_sec is not None and end_sec <= effective_start:
+        raise ValueError("裁剪结束时间必须大于开始时间。")
+    if max_duration is not None and max_duration > 0:
+        if effective_start >= max_duration:
+            raise ValueError(f"裁剪开始时间已超出视频总时长（{format_duration(max_duration)}）。")
+    return start_sec, end_sec
+
+
 @dataclass(slots=True)
 class VideoFormat:
     """Represents a selectable video stream parsed from a web page."""
@@ -75,6 +119,45 @@ class VideoFormat:
 
 
 @dataclass(slots=True)
+class SubtitleTrack:
+    """Represents an available manual or auto-generated subtitle language track."""
+
+    lang: str
+    name: str
+    is_auto: bool = False
+
+    def display_label(self) -> str:
+        tag = "自动字幕" if self.is_auto else "人工字幕"
+        return f"{self.name} ({self.lang} · {tag})"
+
+
+@dataclass(slots=True)
+class PlaylistEntry:
+    """A single selectable item inside a playlist, multi-part video, or channel."""
+
+    index: int
+    title: str
+    url: str
+    duration: int | None = None
+    uploader: str = ""
+
+    @property
+    def human_duration(self) -> str:
+        return format_duration(self.duration) if self.duration is not None else ""
+
+
+@dataclass(slots=True)
+class PlaylistInfo:
+    """Flat metadata for a playlist, multi-P collection, or channel."""
+
+    url: str
+    title: str
+    uploader: str
+    extractor: str
+    entries: list[PlaylistEntry] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class VideoInfo:
     """Parsed metadata for a web video URL."""
 
@@ -85,6 +168,9 @@ class VideoInfo:
     thumbnail_url: str | None
     extractor: str
     formats: list[VideoFormat] = field(default_factory=list)
+    subtitles: list[SubtitleTrack] = field(default_factory=list)
+    has_playlist: bool = False
+    playlist_info: PlaylistInfo | None = None
 
     @property
     def human_duration(self) -> str:
@@ -121,6 +207,12 @@ class DownloadRequest:
     network: NetworkConfig = field(default_factory=NetworkConfig)
     direct_url: str | None = None
     referer: str | None = None
+    subtitle_mode: str = "none"  # "none", "external_srt", "external_vtt", "embed"
+    subtitle_langs: list[str] = field(default_factory=list)
+    download_thumbnail: bool = False
+    thumbnail_url: str | None = None
+    clip_start: float | None = None
+    clip_end: float | None = None
 
 
 @dataclass(slots=True)
