@@ -292,3 +292,23 @@ class ImageDownloadWorker(QThread):
                 self.finished_ok.emit(ok, err, str(folder))
         except Exception as exc:
             self.failed.emit(strip_ansi(str(exc)))
+
+
+class UpdateCheckWorker(QThread):
+    """Checks GitHub Releases for a newer MediaVault version in the background."""
+
+    checked = Signal(object)  # UpdateCheckResult
+    failed = Signal(str)
+
+    def __init__(self, proxy: str = "") -> None:
+        super().__init__()
+        self._proxy = proxy
+
+    def run(self) -> None:
+        try:
+            from video_downloader.updater import check_for_updates
+
+            result = check_for_updates(proxy=self._proxy)
+            self.checked.emit(result)
+        except Exception as exc:
+            self.failed.emit(strip_ansi(str(exc)))

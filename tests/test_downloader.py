@@ -628,3 +628,82 @@ def test_v1_1_dialogs_and_advanced_drawer_smoke() -> None:
     auth_dlg.deleteLater()
     w.deleteLater()
     app.processEvents()
+
+
+def test_updater_semver_asset_matching_and_tags_fallback(monkeypatch) -> None:
+    from video_downloader.updater import (
+        check_for_updates,
+        is_newer_version,
+        parse_semver,
+        pick_platform_asset_url,
+    )
+
+    assert parse_semver("v1.2.0") == (1, 2, 0)
+    assert is_newer_version("1.3.0", "1.2.0") is True
+    assert is_newer_version("v1.2.0", "1.2.0") is False
+    assert is_newer_version("1.1.9", "1.2.0") is False
+
+    assets = [
+        {"name": "MediaVault-1.3.0-arm64.pkg", "browser_download_url": "https://dl/arm64.pkg"},
+        {"name": "MediaVault-1.3.0-x86_64.pkg", "browser_download_url": "https://dl/x86_64.pkg"},
+        {"name": "MediaVault-1.3.0-win64-setup.exe", "browser_download_url": "https://dl/setup.exe"},
+    ]
+    assert pick_platform_asset_url(assets, sys_platform="darwin", machine="arm64") == "https://dl/arm64.pkg"
+    assert pick_platform_asset_url(assets, sys_platform="darwin", machine="x86_64") == "https://dl/x86_64.pkg"
+    assert pick_platform_asset_url(assets, sys_platform="win32", machine="AMD64") == "https://dl/setup.exe"
+
+    # Simulate no formal release yet (404) -> falls back cleanly to /tags.
+    def _fake_fetch(url: str, proxy: str = "", timeout: int = 10):
+        if url.endswith("/releases/latest"):
+            return 404, {}
+        return 200, [{"name": "v1.1.0"}, {"name": "v1.3.0"}]
+
+    monkeypatch.setattr("video_downloader.updater._fetch_json", _fake_fetch)
+    res = check_for_updates(current_version="1.2.0")
+    assert res.has_update is True
+    assert res.latest_version == "1.3.0"
+
+
+def test_windows_chromium_discovery_and_v1_2_settings(tmp_path: Path, monkeypatch) -> None:
+    fake_chrome = tmp_path / "Google" / "Chrome" / "Application" / "chrome.exe"
+    fake_chrome.parent.mkdir(parents=True)
+    fake_chrome.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr("video_downloader.sniffer.sys.platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("PROGRAMFILES", "")
+    monkeypatch.setenv("PROGRAMFILES(X86)", "")
+    monkeypatch.setattr("video_downloader.sniffer.shutil.which", lambda _name: None)
+    assert find_system_chromium() == str(fake_chrome)
+
+    cfg = tmp_path / "settings_v12.json"
+    save_settings(AppSettings(minimize_to_tray=True, show_drop_floating=True), cfg)
+    loaded = load_settings(cfg)
+    assert loaded.minimize_to_tray is True
+    assert loaded.show_drop_floating is True
+
+
+def test_v1_2_drop_floating_and_tray_smoke() -> None:
+    from PySide6.QtCore import QMimeData, QUrl
+    from video_downloader.ui.main_window import MainWindow
+    from video_downloader.ui.tray_drop import DropFloatingWidget, extract_dropped_urls
+
+    app = _get_qapp()
+    assert app is not None
+
+    mime = QMimeData()
+    mime.setUrls([QUrl("https://www.bilibili.com/video/BV1test"), QUrl("file:///tmp/local.txt")])
+    assert extract_dropped_urls(mime) == ["https://www.bilibili.com/video/BV1test"]
+
+    floater = DropFloatingWidget()
+    floater.flash_enqueued(2)
+    assert floater._flash_text == "已入队 +2"
+
+    w = MainWindow()
+    assert w.acceptDrops() is True
+    assert w.settings_page.check_update_btn.text() == "检查更新"
+    w._force_quit = True
+    w.close()
+    floater.deleteLater()
+    w.deleteLater()
+    app.processEvents()

@@ -30,20 +30,33 @@ CONTROL_HEIGHT = 36
 
 
 def reveal_in_finder(path_str: str) -> None:
-    """Highlight a downloaded file or open a folder in macOS Finder."""
+    """Highlight a downloaded file or open a folder in macOS Finder / Windows Explorer / Linux."""
     target = Path(path_str).expanduser()
     if sys.platform == "darwin" and target.exists():
         subprocess.Popen(["open", "-R", str(target)])
+        return
+    if sys.platform == "win32" and target.exists():
+        if target.is_dir():
+            subprocess.Popen(["explorer", str(target)])
+        else:
+            subprocess.Popen(["explorer", f"/select,{target}"])
         return
     folder = target if target.is_dir() else target.parent
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
 
 def open_url_in_chrome(url: str) -> None:
-    """Open a webpage in the user's real Chrome browser (or default OS browser) for manual login/verification."""
+    """Open a webpage in the user's real Chrome/Edge browser (or default OS browser) for manual login."""
     if sys.platform == "darwin" and Path("/Applications/Google Chrome.app").exists():
         subprocess.Popen(["open", "-a", "Google Chrome", url])
         return
+    if sys.platform == "win32":
+        from video_downloader.sniffer import find_system_chromium
+
+        browser = find_system_chromium()
+        if browser:
+            subprocess.Popen([browser, url])
+            return
     QDesktopServices.openUrl(QUrl(url))
 
 

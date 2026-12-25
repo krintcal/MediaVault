@@ -22,6 +22,8 @@ class AppSettings:
     max_concurrent_downloads: int = 2
     auto_retry_once: bool = True
     watch_clipboard: bool = False
+    minimize_to_tray: bool = False
+    show_drop_floating: bool = False
     enable_dynamic_sniffer: bool = True
     theme: str = "obsidian"
     window_width: int = 1020
@@ -69,6 +71,8 @@ def load_settings(path: Path | None = None) -> AppSettings:
             max_concurrent_downloads=int(raw.get("max_concurrent_downloads") or 2),
             auto_retry_once=bool(raw.get("auto_retry_once", True)),
             watch_clipboard=bool(raw.get("watch_clipboard", False)),
+            minimize_to_tray=bool(raw.get("minimize_to_tray", False)),
+            show_drop_floating=bool(raw.get("show_drop_floating", False)),
             enable_dynamic_sniffer=bool(raw.get("enable_dynamic_sniffer", True)),
             theme=str(raw.get("theme") or "obsidian"),
             window_width=int(raw.get("window_width") or 1020),

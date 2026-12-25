@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 from html.parser import HTMLParser
 import importlib.util
+import os
 import re
 import shutil
 import sys
@@ -115,7 +116,7 @@ def _has_curl_cffi() -> bool:
 
 
 def find_system_chromium() -> str | None:
-    """Locate an already-installed Chromium-based browser on the host OS."""
+    """Locate an already-installed Chromium-based browser on macOS, Windows, or Linux."""
     candidates: list[Path] = []
     if sys.platform == "darwin":
         candidates.extend(
@@ -126,11 +127,29 @@ def find_system_chromium() -> str | None:
                 Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
             ]
         )
+    elif sys.platform == "win32":
+        win_roots = [
+            os.environ.get("PROGRAMFILES", ""),
+            os.environ.get("PROGRAMFILES(X86)", ""),
+            os.environ.get("LOCALAPPDATA", ""),
+        ]
+        rel_bins = (
+            Path("Google/Chrome/Application/chrome.exe"),
+            Path("Microsoft/Edge/Application/msedge.exe"),
+            Path("BraveSoftware/Brave-Browser/Application/brave.exe"),
+            Path("Chromium/Application/chrome.exe"),
+        )
+        for root in win_roots:
+            if not root:
+                continue
+            for rel in rel_bins:
+                candidates.append(Path(root) / rel)
+
     for path in candidates:
         if path.exists():
             return str(path)
 
-    for binary in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
+    for binary in ("google-chrome", "chrome", "msedge", "chromium", "chromium-browser", "microsoft-edge"):
         found = shutil.which(binary)
         if found:
             return found

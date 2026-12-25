@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from video_downloader import __version__
 from video_downloader.downloader import has_curl_cffi, resolve_ffmpeg_path
 from video_downloader.models import AuthConfig, NetworkConfig
 from video_downloader.settings import AppSettings
@@ -28,6 +30,7 @@ from video_downloader.sniffer import find_system_chromium
 from video_downloader.ui.dialogs import CONTROL_HEIGHT, make_swatch_icon, reveal_in_finder
 from video_downloader.ui.styles import THEMES, ThemePalette
 from video_downloader.ui.widgets import CleanComboBox, PillStepper, ToggleSwitch
+from video_downloader.updater import DEFAULT_GITHUB_REPO
 
 
 class SettingsPage(QScrollArea):
@@ -39,6 +42,9 @@ class SettingsPage(QScrollArea):
     max_concurrent_changed = Signal(int)
     auto_retry_changed = Signal(bool)
     watch_clipboard_changed = Signal(bool)
+    minimize_to_tray_changed = Signal(bool)
+    show_drop_floating_changed = Signal(bool)
+    check_updates_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -155,6 +161,22 @@ class SettingsPage(QScrollArea):
             checked=True,
         )
 
+        tray_label = QLabel("菜单栏常驻")
+        tray_label.setObjectName("sectionTitle")
+        self.minimize_to_tray_cb = ToggleSwitch(
+            "关闭主窗口时最小化到顶部菜单栏/托盘继续后台下载（托盘菜单可彻底退出）",
+            checked=False,
+        )
+        self.minimize_to_tray_cb.toggled.connect(self.minimize_to_tray_changed.emit)
+
+        drop_label = QLabel("悬浮拖拽球")
+        drop_label.setObjectName("sectionTitle")
+        self.show_drop_floating_cb = ToggleSwitch(
+            "显示置顶桌面悬浮拖拽球，从浏览器拖入链接即可后台静默进队下载",
+            checked=False,
+        )
+        self.show_drop_floating_cb.toggled.connect(self.show_drop_floating_changed.emit)
+
         s_grid.addWidget(dir_label, 0, 0)
         s_grid.addWidget(self.output_dir_input, 0, 1)
         s_grid.addWidget(browse_btn, 0, 2)
@@ -182,6 +204,12 @@ class SettingsPage(QScrollArea):
 
         s_grid.addWidget(sniffer_label, 5, 0)
         s_grid.addWidget(self.dynamic_sniffer_cb, 5, 1, 1, 3)
+
+        s_grid.addWidget(tray_label, 6, 0)
+        s_grid.addWidget(self.minimize_to_tray_cb, 6, 1, 1, 3)
+
+        s_grid.addWidget(drop_label, 7, 0)
+        s_grid.addWidget(self.show_drop_floating_cb, 7, 1, 1, 3)
         s_grid.setColumnStretch(1, 1)
         layout.addWidget(storage_card)
 
@@ -246,6 +274,37 @@ class SettingsPage(QScrollArea):
         grid.setColumnStretch(1, 1)
         layout.addWidget(net_card)
 
+        # Card 4: About & In-App Update Check
+        about_card = self._make_card()
+        about_row = QHBoxLayout(about_card)
+        about_row.setContentsMargins(18, 14, 18, 14)
+        about_row.setSpacing(10)
+
+        about_col = QVBoxLayout()
+        about_col.setSpacing(2)
+        ver_title = QLabel(f"MediaVault v{__version__}")
+        ver_title.setObjectName("sectionTitle")
+        self.update_status_lbl = QLabel(f"开源仓库：{DEFAULT_GITHUB_REPO}")
+        self.update_status_lbl.setObjectName("subtitle")
+        about_col.addWidget(ver_title)
+        about_col.addWidget(self.update_status_lbl)
+
+        self.check_update_btn = QPushButton("检查更新")
+        self.check_update_btn.setFixedHeight(CONTROL_HEIGHT)
+        self.check_update_btn.setMinimumWidth(96)
+        self.check_update_btn.clicked.connect(self.check_updates_requested.emit)
+
+        repo_btn = QPushButton("GitHub Releases")
+        repo_btn.setFixedHeight(CONTROL_HEIGHT)
+        repo_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(f"https://github.com/{DEFAULT_GITHUB_REPO}/releases"))
+        )
+
+        about_row.addLayout(about_col, stretch=1)
+        about_row.addWidget(repo_btn)
+        about_row.addWidget(self.check_update_btn)
+        layout.addWidget(about_card)
+
         save_row = QHBoxLayout()
         save_row.addStretch()
         save_btn = QPushButton("保存设置")
@@ -274,6 +333,8 @@ class SettingsPage(QScrollArea):
         self.auto_retry_cb.apply_theme(theme)
         self.watch_clipboard_cb.apply_theme(theme)
         self.dynamic_sniffer_cb.apply_theme(theme)
+        self.minimize_to_tray_cb.apply_theme(theme)
+        self.show_drop_floating_cb.apply_theme(theme)
 
     def load_from_settings(self, settings: AppSettings) -> None:
         self.output_dir_input.setText(settings.output_dir)
@@ -283,6 +344,8 @@ class SettingsPage(QScrollArea):
         self.concurrency_stepper.setValue(settings.concurrent_fragments)
         self.auto_retry_cb.setChecked(settings.auto_retry_once)
         self.watch_clipboard_cb.setChecked(settings.watch_clipboard)
+        self.minimize_to_tray_cb.setChecked(settings.minimize_to_tray)
+        self.show_drop_floating_cb.setChecked(settings.show_drop_floating)
         self.dynamic_sniffer_cb.setChecked(settings.enable_dynamic_sniffer)
 
         target_auth = (settings.auth_mode, settings.auth_browser)
