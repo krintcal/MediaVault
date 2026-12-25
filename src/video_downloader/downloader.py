@@ -36,6 +36,38 @@ _TLS_FALLBACK_TRIGGERS = (
     "remotedisconnected",
     "tls",
 )
+_RETRYABLE_ERROR_MARKERS = (
+    "timed out",
+    "timeout",
+    "http error 429",
+    "429 too many requests",
+    "http error 502",
+    "http error 503",
+    "http error 504",
+    "connection reset",
+    "connection aborted",
+    "remotedisconnected",
+    "unexpected_eof_while_reading",
+    "incomplete read",
+    "temporarily unavailable",
+)
+_NON_RETRYABLE_ERROR_MARKERS = (
+    "http error 404",
+    "http error 410",
+    "unsupported url",
+    "人机验证",
+    "访问限制",
+    "sign in to confirm",
+    "not found",
+)
+
+
+def is_retryable_download_error(error_msg: str) -> bool:
+    """Return True only for transient network/rate-limit errors worth one automatic retry."""
+    lower = (error_msg or "").lower()
+    if any(bad in lower for bad in _NON_RETRYABLE_ERROR_MARKERS):
+        return False
+    return any(marker in lower for marker in _RETRYABLE_ERROR_MARKERS)
 _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -432,6 +464,7 @@ def _download_once(
     ydl_opts: dict[str, Any] = {
         "format": request.format_selector,
         "outtmpl": str(output_dir / "%(title).120B [%(id)s].%(ext)s"),
+        "continuedl": True,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -527,7 +560,7 @@ def _download_direct_stream(
     on_progress: Callable[[DownloadProgress], None] | None,
     is_cancelled: Callable[[], bool] | None,
 ) -> Path:
-    """Stream-download a direct HTTP file URL when yt-dlp rejects it as unsupported."""
+    """Stream-download a direct HTTP file URL with .part Range resume support."""
     headers = {
         "User-Agent": _DEFAULT_USER_AGENT,
         "Accept": "*/*",
@@ -537,8 +570,15 @@ def _download_direct_stream(
     if request.referer:
         headers["Referer"] = request.referer
 
+    prelim_name = re.sub(r'[\\/:*?"<>|]+', "_", Path(unquote(urlparse(target_url).path)).name or "")
+    prelim_part = (output_dir / f"{prelim_name}.part") if (prelim_name and "." in prelim_name) else None
+    resume_offset = prelim_part.stat().st_size if (prelim_part and prelim_part.exists() and prelim_part.stat().st_size > 0) else 0
+    if resume_offset > 0:
+        headers["Range"] = f"bytes={resume_offset}-"
+
     proxy = request.network.proxy.strip()
     proxies = {"http": proxy, "https": proxy} if proxy else None
+    resp_status = 200
 
     if has_curl_cffi():
         from curl_cffi import requests as curl_requests
@@ -553,6 +593,7 @@ def _download_direct_stream(
             allow_redirects=True,
         )
         resp.raise_for_status()
+        resp_status = int(resp.status_code)
         ct = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
         if ct in {"text/html", "application/xhtml+xml"}:
             resp.close()
@@ -566,6 +607,7 @@ def _download_direct_stream(
     else:
         req = Request(target_url, headers=headers)
         resp = _urllib_urlopen(req, proxy=proxy, timeout=30)
+        resp_status = int(getattr(resp, "status", 200))
         ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ct in {"text/html", "application/xhtml+xml"}:
             resp.close()
@@ -603,11 +645,18 @@ def _download_direct_stream(
     filename = re.sub(r'[\\/:*?"<>|]+', "_", filename)
     dest_path = make_unique_filepath(output_dir, filename)
 
-    downloaded = 0
+    resuming = bool(resume_offset > 0 and resp_status == 206 and prelim_part and prelim_part.exists())
+    part_path = prelim_part if resuming else output_dir / f"{dest_path.name}.part"
+    write_mode = "ab" if resuming else "wb"
+    downloaded = resume_offset if resuming else 0
+    if resuming and total_bytes is not None:
+        total_bytes = resume_offset + total_bytes
+
     started_at = time.monotonic()
+    session_bytes = 0
     last_emit_at = 0.0
     try:
-        with dest_path.open("wb") as fh:
+        with part_path.open(write_mode) as fh:
             for chunk in chunk_iter:
                 if is_cancelled and is_cancelled():
                     raise DownloadCancelledError("下载已取消。")
@@ -615,12 +664,13 @@ def _download_direct_stream(
                     continue
                 fh.write(chunk)
                 downloaded += len(chunk)
+                session_bytes += len(chunk)
                 now = time.monotonic()
                 if now - last_emit_at < 0.08 and (not total_bytes or downloaded < total_bytes):
                     continue
                 last_emit_at = now
                 elapsed = max(now - started_at, 0.001)
-                speed = downloaded / elapsed
+                speed = session_bytes / elapsed
                 percent = (downloaded / total_bytes * 100.0) if total_bytes else 0.0
                 eta = int((total_bytes - downloaded) / speed) if (total_bytes and speed > 0) else None
                 if on_progress:
@@ -633,11 +683,12 @@ def _download_direct_stream(
                             speed=speed,
                             eta=eta,
                             filename=str(dest_path),
-                            message="正在直链下载...",
+                            message="正在断点续传..." if resuming else "正在直链下载...",
                         )
                     )
+        part_path.replace(dest_path)
     except DownloadCancelledError:
-        dest_path.unlink(missing_ok=True)
+        part_path.unlink(missing_ok=True)
         raise
     finally:
         try:

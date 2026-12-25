@@ -6,7 +6,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QObject, QThread, Signal
 
 from video_downloader.downloader import DownloadCancelledError, download_video, parse_video, strip_ansi
 from video_downloader.image_sniffer import download_images_batch, fetch_image_bytes, sniff_webpage_images
@@ -136,45 +136,78 @@ class ImageScanWorker(QThread):
             self.failed.emit(strip_ansi(str(exc)))
 
 
-class ImageThumbBatchWorker(QThread):
-    """Concurrently loads thumbnail previews for discovered gallery images with fast cancellation."""
+class ImageThumbLoader(QObject):
+    """Viewport-driven on-demand thumbnail loader with generation isolation and fast cancellation."""
 
     thumb_ready = Signal(int, str, bytes)  # (generation, image_url, raw_bytes)
 
-    def __init__(self, items: list[ImageItem], proxy: str = "", generation: int = 0) -> None:
-        super().__init__()
-        self._items = items[:60]  # cap preview prefetch for snappy UI
-        self._proxy = proxy
-        self._generation = generation
-        self._stop_event = threading.Event()
+    def __init__(self, max_workers: int = 4, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._max_workers = max_workers
+        self._pool: ThreadPoolExecutor | None = None
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._in_flight: set[str] = set()
+        self._closed = False
 
-    def stop(self) -> None:
-        self._stop_event.set()
+    @property
+    def generation(self) -> int:
+        return self._generation
 
-    def run(self) -> None:
-        def _load_one(item: ImageItem) -> None:
-            if self._stop_event.is_set():
+    def _ensure_pool(self) -> ThreadPoolExecutor:
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="mv_thumb")
+        return self._pool
+
+    def reset(self) -> int:
+        """Advance generation and discard pending/in-flight tracking for a fresh scan."""
+        with self._lock:
+            self._generation += 1
+            self._in_flight.clear()
+            old_pool = self._pool
+            self._pool = None
+        if old_pool is not None:
+            old_pool.shutdown(wait=False, cancel_futures=True)
+        return self._generation
+
+    def request_items(self, items: list[ImageItem], proxy: str = "") -> None:
+        """Submit only unrequested visible items to the bounded worker pool."""
+        if self._closed or not items:
+            return
+        with self._lock:
+            gen = self._generation
+            to_submit: list[ImageItem] = []
+            for item in items:
+                if item.url not in self._in_flight:
+                    self._in_flight.add(item.url)
+                    to_submit.append(item)
+            if not to_submit:
+                return
+            pool = self._ensure_pool()
+
+        def _fetch(target: ImageItem, expected_gen: int) -> None:
+            if self._closed or self._generation != expected_gen:
                 return
             try:
-                data, _ = fetch_image_bytes(item.url, referer=item.referer, proxy=self._proxy, timeout=8)
-                if data and not self._stop_event.is_set():
-                    self.thumb_ready.emit(self._generation, item.url, data)
+                data, _ = fetch_image_bytes(target.url, referer=target.referer, proxy=proxy, timeout=8)
+                if data and not self._closed and self._generation == expected_gen:
+                    self.thumb_ready.emit(expected_gen, target.url, data)
             except Exception:
                 return
+            finally:
+                with self._lock:
+                    if self._generation == expected_gen:
+                        self._in_flight.discard(target.url)
 
-        pool = ThreadPoolExecutor(max_workers=6)
-        try:
-            futures = [pool.submit(_load_one, item) for item in self._items]
-            for fut in futures:
-                if self._stop_event.is_set():
-                    break
-                try:
-                    fut.result(timeout=9)
-                except Exception:
-                    pass
-        finally:
-            # Do not block waiting for in-flight HTTP requests when cancelled.
-            pool.shutdown(wait=False, cancel_futures=True)
+        for item in to_submit:
+            try:
+                pool.submit(_fetch, item, gen)
+            except RuntimeError:
+                break
+
+    def shutdown(self) -> None:
+        self._closed = True
+        self.reset()
 
 
 class ImageDownloadWorker(QThread):

@@ -19,6 +19,9 @@ class AppSettings:
     cookie_file: str = ""
     proxy: str = ""
     concurrent_fragments: int = 6
+    max_concurrent_downloads: int = 2
+    auto_retry_once: bool = True
+    watch_clipboard: bool = False
     enable_dynamic_sniffer: bool = True
     theme: str = "obsidian"
     window_width: int = 1020
@@ -29,6 +32,8 @@ class AppSettings:
             self.output_dir = str(Path.home() / "Downloads")
         if self.concurrent_fragments < 1 or self.concurrent_fragments > 16:
             self.concurrent_fragments = 6
+        if self.max_concurrent_downloads < 1 or self.max_concurrent_downloads > 3:
+            self.max_concurrent_downloads = 2
         if self.theme not in {"obsidian", "frosted", "warm_film"}:
             self.theme = "obsidian"
         self.window_width = max(860, min(self.window_width, 2400))
@@ -61,6 +66,9 @@ def load_settings(path: Path | None = None) -> AppSettings:
             cookie_file=str(raw.get("cookie_file") or ""),
             proxy=str(raw.get("proxy") or ""),
             concurrent_fragments=int(raw.get("concurrent_fragments") or 6),
+            max_concurrent_downloads=int(raw.get("max_concurrent_downloads") or 2),
+            auto_retry_once=bool(raw.get("auto_retry_once", True)),
+            watch_clipboard=bool(raw.get("watch_clipboard", False)),
             enable_dynamic_sniffer=bool(raw.get("enable_dynamic_sniffer", True)),
             theme=str(raw.get("theme") or "obsidian"),
             window_width=int(raw.get("window_width") or 1020),

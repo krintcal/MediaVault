@@ -366,3 +366,103 @@ def test_postprocess_direct_stream_extracts_mp3_with_ffmpeg(tmp_path: Path, monk
     assert out.exists()
     assert not src.exists()
     assert "-vn" in captured_cmd and "libmp3lame" in captured_cmd
+
+
+def test_is_retryable_download_error_classification() -> None:
+    from video_downloader.downloader import is_retryable_download_error
+
+    assert is_retryable_download_error("Read timed out after 30s") is True
+    assert is_retryable_download_error("HTTP Error 429: Too Many Requests") is True
+    assert is_retryable_download_error("Connection reset by peer") is True
+    assert is_retryable_download_error("HTTP Error 404: Not Found") is False
+    assert is_retryable_download_error("ERROR: Unsupported URL: https://x.test") is False
+    assert is_retryable_download_error("目标网页返回了人机验证页") is False
+
+
+def test_settings_v1_fields_roundtrip_and_clamp(tmp_path: Path) -> None:
+    cfg = tmp_path / "settings_v1.json"
+    save_settings(
+        AppSettings(
+            max_concurrent_downloads=3,
+            auto_retry_once=False,
+            watch_clipboard=True,
+        ),
+        cfg,
+    )
+    loaded = load_settings(cfg)
+    assert loaded.max_concurrent_downloads == 3
+    assert loaded.auto_retry_once is False
+    assert loaded.watch_clipboard is True
+    assert AppSettings(max_concurrent_downloads=99).max_concurrent_downloads == 2
+
+
+def test_download_manager_concurrency_retry_and_batch_cancel(tmp_path: Path, monkeypatch) -> None:
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QApplication
+    from video_downloader.download_manager import DownloadManager
+    from video_downloader.models import DownloadRequest
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    monkeypatch.setattr("video_downloader.download_manager.append_history", lambda _entry: None)
+
+    created_workers: list[_MockWorker] = []
+
+    class _MockWorker(QObject):
+        progress = Signal(object)
+        finished_ok = Signal(str)
+        cancelled = Signal()
+        failed = Signal(str)
+
+        def __init__(self, req: DownloadRequest) -> None:
+            super().__init__()
+            self.req = req
+            self.started = False
+            self.was_cancelled = False
+            created_workers.append(self)
+
+        def start(self) -> None:
+            self.started = True
+
+        def cancel(self) -> None:
+            self.was_cancelled = True
+            self.cancelled.emit()
+
+    mgr = DownloadManager(
+        max_concurrent_downloads=2,
+        auto_retry_once=True,
+        worker_factory=_MockWorker,
+        retry_delay_ms=0,
+    )
+
+    def _req(n: int) -> DownloadRequest:
+        return DownloadRequest(url=f"https://example.com/v{n}.mp4", output_dir=tmp_path, format_selector="best")
+
+    # 1. Enqueue 3 batch tasks with max_concurrent=2 -> only 2 start immediately.
+    tasks = mgr.enqueue_batch([(f"T{i}", f"https://example.com/v{i}.mp4", "video", _req(i)) for i in (1, 2, 3)])
+    assert len(created_workers) == 2
+    assert tasks[0].status == "downloading"
+    assert tasks[1].status == "downloading"
+    assert tasks[2].status == "queued"
+
+    # 2. First worker fails with transient timeout -> auto-retries once!
+    created_workers[0].failed.emit("Read timed out")
+    assert tasks[0].retry_count == 1
+    assert len(created_workers) == 3  # task 3 started when slot freed, or task 1 retried
+
+    # 3. Cancel remaining active/queued tasks -> _batch_session_ids must clear cleanly.
+    for t in tasks:
+        if t.status in {"downloading", "queued"}:
+            mgr.cancel_task(t.task_id)
+    assert mgr._batch_session_ids == set()
+
+    # 4. Non-retryable 404 on a single task must NOT auto-retry.
+    single_failed_calls: list[tuple[str, str]] = []
+    mgr.single_failed.connect(lambda tid, err: single_failed_calls.append((tid, err)))
+    before_count = len(created_workers)
+    t4 = mgr.enqueue_single("Dead", "https://example.com/404.mp4", "video", _req(4))
+    assert len(created_workers) == before_count + 1
+    created_workers[-1].failed.emit("HTTP Error 404: Not Found")
+    assert t4.status == "failed"
+    assert t4.retry_count == 0
+    assert len(single_failed_calls) == 1

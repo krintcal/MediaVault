@@ -193,4 +193,5 @@ class DownloadTask:
     filepath: str = ""
     error_message: str = ""
     timestamp: str = ""
+    retry_count: int = 0
     request: DownloadRequest | None = None
